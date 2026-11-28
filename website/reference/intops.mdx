@@ -5,7 +5,7 @@ description: "The chip's definitions of the nonlinear ops, on SF16 codes, bit fo
 
 `sf.intops` is the integer definition of the ops outside the matmuls, built only from sf's own arithmetic. It is Alosh's `sf_intops_ref.py` (2026-11-18), ported bit for bit; the original is kept unchanged as `tests/data/sf_intops_ref_v0.py`, and the tests compare every input code. Golden vectors: `spec/golden/intops/` (`tools/gen_golden_intops.py`, `--check` to verify).
 
-**Format.** SF16 codes: signed integers in [-32767, 32767], value = code / 2^15. `mul` truncates toward zero, `add` saturates, row sums are exact with one round-half-to-even scaling (the MX sum and POP).
+**Format.** SF16 codes: signed integers in [-32767, 32767], value = code / 2^15. `mul` truncates toward zero (`mul_rne` rounds to nearest, ties to even), `add` saturates, row sums are exact with one round-half-to-even scaling (the MX sum and POP).
 
 | Function | What it computes |
 |---|---|
@@ -17,7 +17,8 @@ description: "The chip's definitions of the nonlinear ops, on SF16 codes, bit fo
 | `softmax_row_v0(s, k)` | Alosh's softmax, unchanged: P at scale 1. |
 | `softmax_row(s, k, visible=None)` | sf's softmax: returns `(t, ep)`, P = t · 2^(ep-15). Masked keys (`visible` False) give 0 and are not summed. |
 | `softmax(s, k, visible=None)` | `softmax_row` for a batch of rows (one k per row). |
-| `norm_row(x, gamma, beta, ...)` | LayerNorm / RMSNorm of one row: exact MX sums, the rest in sf16 arithmetic, `rsqrt_norm` for 1/sqrt. |
+| `norm_row_v0(x, gamma, beta, ...)` | Alosh's norm, unchanged: LayerNorm / RMSNorm of one row, exact MX sums, the rest in sf16 arithmetic, `rsqrt_norm` for 1/sqrt. Every multiply truncates. |
+| `norm_row(x, gamma, beta, ...)` | sf's norm: `norm_row_v0` with its last two multiplies (z · y, then · gamma) rounded to nearest, ties to even (`mul_rne`). Truncating them shrinks rows that have an outlier channel (GPT-2's `ln_f`: median scale 0.987, now 0.9998). Alosh, 2026-11-28. |
 | `norm_rows(x, gamma, beta, eps, rms)` | Float rows through `norm_row`: one exponent per row for the input (one step higher where x - mean would saturate) and the output (from its largest value before and after the beta add). |
 | `softmax_rows(x)`, `xsig_rows(x, cubic)` | Float rows through the integer definitions, for models on the host. Scores: the row max subtracted first, then k = 4, or 5 if a key is more than 16 below the max (`softmax_rows_raw`: Alosh's raw-score convention, k = 4 redone at 5, 6). GELU / SiLU: one exponent per row from max \|x\|, 0..6. |
 

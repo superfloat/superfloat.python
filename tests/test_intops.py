@@ -60,8 +60,36 @@ def test_softmax_v0_and_norms_are_alosh_s():
     x = np.clip(np.round(rng.normal(0, 0.2, 96) * 32768), -32767, 32767).astype(np.int64)
     g = np.full(96, 20000)
     b = np.full(96, 300)
-    assert np.array_equal(I.norm_row(x, g, b, 0, 0, 0, 0), R.norm_row(x, g, b, 0, 0, 0, 0))
-    assert np.array_equal(I.norm_row(x, g, b, 0, 0, 0, 0, rms=True), R.norm_row(x, g, b, 0, 0, 0, 0, rms=True))
+    assert np.array_equal(I.norm_row_v0(x, g, b, 0, 0, 0, 0), R.norm_row(x, g, b, 0, 0, 0, 0))
+    assert np.array_equal(I.norm_row_v0(x, g, b, 0, 0, 0, 0, rms=True), R.norm_row(x, g, b, 0, 0, 0, 0, rms=True))
+
+
+def test_norm_row_is_v0_with_its_last_two_multiplies_rounded():
+    """norm_row = Alosh's v0 with t = mul(mul(z, y), gamma) rounded to nearest, ties to even (his call, 28 Nov):
+    checked against his reference with only that line changed."""
+    import inspect
+    src = inspect.getsource(R.norm_row)
+    assert src.count("t = mul(mul(z, y), _np(gamma))") == 1
+    ns = dict(vars(R), mul_rne=I.mul_rne)
+    exec(src.replace("t = mul(mul(z, y), _np(gamma))", "t = mul_rne(mul_rne(z, y), _np(gamma))"), ns)
+    rng = np.random.default_rng(2)
+    for n in (8, 96, 768, 1000):
+        x = np.clip(np.round(rng.normal(0, 0.2, n) * 32768), -32767, 32767).astype(np.int64)
+        x[3] = 32000                                       # an outlier channel
+        g = np.clip(np.round(rng.normal(0.6, 0.2, n) * 32768), -32767, 32767).astype(np.int64)
+        b = np.full(n, 300)
+        for rms in (False, True):
+            want = ns["norm_row"](x, g, b, 0, 0, 0, 0, rms=rms)
+            assert np.array_equal(I.norm_row(x, g, b, 0, 0, 0, 0, rms=rms), want)
+
+
+def test_mul_rne_rounds_half_to_even():
+    a = np.array([1, 3, 16384, 16384, -16384, 32767, 0])
+    b = np.array([16384, 16384, 1, 3, 3, 32767, 5])
+    # 1*16384 = 0.5 ulp -> 0 (even); 3*16384 = 1.5 -> 2; 16384*3 = 1.5 -> 2; signs mirror; 32767^2 / 2^15 = 32766.00003 -> 32766
+    assert I.mul_rne(a, b).tolist() == [0, 2, 0, 2, -2, 32766, 0]
+    p = a * b
+    assert np.all(np.abs(I.mul_rne(a, b) * 32768 - p) <= 16384)
 
 
 def test_gelu_and_silu_track_float():

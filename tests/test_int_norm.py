@@ -43,13 +43,11 @@ def test_a_row_is_norm_row_at_the_chosen_exponents():
     assert np.array_equal(I.norm_rows(x[None], g, b, 1e-5, False)[0], np.asarray(want) / 32768 * 2.0 ** eo)
 
 
-@pytest.mark.xfail(strict=True, reason="known defect: the truncating multiplies in z * y * gamma shrink the rows")
 def test_an_outlier_channel_keeps_the_scale():
     """One channel 40x the others (GPT-2's residual stream has such channels).  The input exponent follows the
-    outlier, so most z codes are small, and the two Q15 multiplies in z * y * gamma truncate toward zero: the rows
-    come out small (median about 0.998 here; GPT-2's ln_f about 0.988).  Rounding those two multiplies brings it
-    back (ln_f 1.00006), but that changes Alosh's definition and is not done.  Strict: when the definition is
-    fixed, this test passes and the xfail has to come off."""
+    outlier, so most z codes are small.  With the two multiplies in z * y * gamma truncating (v0) the rows came out
+    small (median about 0.998 here; GPT-2's ln_f about 0.988); norm_row rounds them to nearest, ties to even
+    (Alosh, 28 Nov), and the scale holds."""
     rng = np.random.default_rng(0)
     x = rng.normal(size=(16, 768)) * 3
     x[:, 5] *= 40

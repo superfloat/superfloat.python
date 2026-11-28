@@ -135,10 +135,15 @@ them. Each one is a single place to change if the team decides differently.
   test, 8 windows of 256 tokens, 2,040 predicted tokens): GPT-2 perplexity 49.547 with float norms, 49.849
   with `norm="integer"`; Qwen2.5-0.5B 22.42025 and 22.42009.  The GPT-2 float-norm run is from an earlier
   version of the eval script, so that pair is close but not a strict same-code comparison.
-  Known defect: with an outlier channel (GPT-2's residual stream has some) most z codes are small and the
-  two truncating Q15 multiplies in z * y * gamma shrink the row (GPT-2's `ln_f` scale 0.988).  Rounding those
-  two multiplies gives 1.00006 and GPT-2 49.612 (an experiment outside the repo, not adopted: it changes
-  Alosh's definition).  `tests/test_int_norm.py` holds this as a strict xfail.
+  Rounding (Alosh, 2026-11-28): with an outlier channel (GPT-2's residual stream has some) most z codes are
+  small and the two truncating Q15 multiplies in z * y * gamma shrank the row.  `norm_row` now rounds those
+  two multiplies to nearest, ties to even (`mul_rne`); Alosh's truncating version stays as `norm_row_v0`
+  and matches `tests/data/sf_intops_ref_v0.py` bit for bit.  Measured on the host, same script for both
+  (`convert(dtype="sf16", accumulate="wide", nonlinear="integer", norm="integer")`, WikiText-2 test, 8 windows
+  of 256 tokens, 2,040 predicted tokens): GPT-2 perplexity 49.8486 truncating, 49.5825 rounded (float 49.538,
+  sf16 with float nonlinears 49.526).  GPT-2 `ln_f` on window 0 (real gamma, beta 0, against float LayerNorm,
+  outputs above 0.5): median scale 0.98749 truncating, 0.99978 rounded.  `tests/test_int_norm.py`'s outlier
+  test now passes as a normal test.
   Not measured: the cost of an sf16 residual stream on Qwen (its baseline run did not finish).
 * Still not done: no kernel has been compiled by the real superfloat-compile.  Kartik's axpy is hand-written
   and the tests use a stand-in compiler; wide kernels have no compiled program.
