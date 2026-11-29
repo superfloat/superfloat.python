@@ -48,6 +48,16 @@ def mul(a, b):
     return np.where((a < 0) ^ (b < 0), -p, p)
 
 
+def mul_rne(a, b):
+    """sf16 multiply rounded to nearest, ties to even (``mul`` truncates toward zero).  Used for the last two
+    multiplies of ``norm_row`` (Alosh, 2026-11-28)."""
+    a, b = _np(a), _np(b)
+    p = np.abs(a) * np.abs(b)
+    q, r = p >> 15, p & 0x7FFF
+    q = q + ((r > 0x4000) | ((r == 0x4000) & (q & 1 == 1)))
+    return np.where((a < 0) ^ (b < 0), -q, q)
+
+
 def add(a, b):
     return np.clip(_np(a) + _np(b), -MAXC, MAXC)
 
@@ -352,6 +362,18 @@ def shr_signed(t, j: int):
 
 
 def norm_row(x, gamma, beta, eo: int, ex: int, eg: int, eb: int, eps: float = 1e-5, rms: bool = False):
+    """LayerNorm / RMSNorm of one row: ``norm_row_v0`` with its last two multiplies (z y, then x gamma) rounded to
+    nearest, ties to even (``mul_rne``), not truncated.  With an outlier channel most z codes are small and the
+    truncation made rows come out small (GPT-2's ln_f scale 0.988); rounding brings it back (Alosh, 2026-11-28)."""
+    return _norm_row(x, gamma, beta, eo, ex, eg, eb, eps, rms, mul_rne)
+
+
+def norm_row_v0(x, gamma, beta, eo: int, ex: int, eg: int, eb: int, eps: float = 1e-5, rms: bool = False):
+    """Alosh's norm_row (v0, bit for bit), every multiply truncating."""
+    return _norm_row(x, gamma, beta, eo, ex, eg, eb, eps, rms, mul)
+
+
+def _norm_row(x, gamma, beta, eo, ex, eg, eb, eps, rms, mul_out):
     """LayerNorm (rms=False) or RMSNorm (rms=True, beta ignored) of one row; a deterministic integer definition.
 
     x codes at scale 2^ex, gamma at 2^eg, beta at 2^eb; output codes at scale 2^eo (sf chooses eo, as for POP).
@@ -361,7 +383,8 @@ def norm_row(x, gamma, beta, eo: int, ex: int, eg: int, eb: int, eps: float = 1e
       q, e  = S / 2^a normalised by two POPs (mx_normalize), then x 2^a/n for n not a power of two, e made even
               by a third POP one step lower; q in [2^13, 2^15), v = q 2^-e
       y     = rsqrt_norm(q) ~ 1/(2 sqrt q)                       1/sqrt(v) = 2 y 2^(e/2)
-      out_i = add(shr_signed(mul(mul(z_i, y), gamma_i), eo - (e/2 + 1 + eg)), shr_signed(beta_i, eo - eb))
+      out_i = add(shr_signed(mul_out(mul_out(z_i, y), gamma_i), eo - (e/2 + 1 + eg)), shr_signed(beta_i, eo - eb))
+    mul_out is ``mul`` in v0 and ``mul_rne`` in norm_row.
     """
     x = _np(x)
     n = len(x)
@@ -387,7 +410,7 @@ def norm_row(x, gamma, beta, eo: int, ex: int, eg: int, eb: int, eps: float = 1e
     if e % 2:                                         # make e even: q in [2^13, 2^14)
         q, e = q >> 1, e - 1
     y = rsqrt_norm(q)
-    t = mul(mul(z, y), _np(gamma))
+    t = mul_out(mul_out(z, y), _np(gamma))
     out = shr_signed(t, eo - (e // 2 + 1 + eg))
     if not rms:
         out = add(out, shr_signed(_np(beta), eo - eb))
@@ -522,6 +545,48 @@ def xsig_rows(x: np.ndarray, cubic: bool) -> np.ndarray:
         c = to_codes(x[r], int(e))
         out[r] = (gelu if cubic else silu)(c, int(e)) / 32768 * 2.0 ** int(e)
     return out
+
+
+def _pow2_exp(v):
+    """The smallest e with |v| < 2^e (v > 0), as an int array; 0 where v is 0."""
+    v = np.asarray(v, np.float64)
+    return np.where(v > 0, np.floor(np.log2(np.maximum(v, 1e-300))) + 1, 0).astype(np.int64)
+
+
+def norm_rows(x: np.ndarray, gamma, beta=None, eps: float = 1e-5, rms: bool = False) -> np.ndarray:
+    """LayerNorm (or RMSNorm, ``rms``) of float rows (last axis) through ``norm_row``.
+
+    Exponents, one per row unless said otherwise:
+      ex  from max |x|, one step higher for a LayerNorm row where x - mean would saturate;
+      eg  from max |gamma|, eb from max |beta| (one each for the whole layer);
+      eo  from the row's largest output, before and after the beta add (both are held at eo), so the output keeps
+          15 bits against it (the chip takes it from the max of the product codes before the final shift, the way
+          POP takes its shift).
+    No gradient: an inference reference, like the other row wrappers."""
+    x = np.asarray(x, np.float64)
+    shp = x.shape
+    x2 = x.reshape(-1, shp[-1])
+    n = x2.shape[-1]
+    g = np.broadcast_to(np.asarray(gamma, np.float64), (n,))
+    b = np.zeros(n) if beta is None or rms else np.broadcast_to(np.asarray(beta, np.float64), (n,))
+    eg, eb = int(_pow2_exp(np.abs(g).max())), int(_pow2_exp(np.abs(b).max()))
+    gc, bc = to_codes(g, eg), to_codes(b, eb)
+    ex = _pow2_exp(np.abs(x2).max(axis=-1) * (1 + 2 ** -14))
+    if not rms:                                       # one step higher only where x - mean would saturate
+        dev = np.abs(x2 - x2.mean(axis=-1, keepdims=True)).max(axis=-1)
+        ex = ex + (dev * (1 + 2 ** -14) >= np.exp2(ex)).astype(np.int64)
+    if rms:
+        t = x2 / np.sqrt((x2 ** 2).mean(axis=-1, keepdims=True) + eps) * g
+    else:
+        mu = x2.mean(axis=-1, keepdims=True)
+        t = (x2 - mu) / np.sqrt(((x2 - mu) ** 2).mean(axis=-1, keepdims=True) + eps) * g
+    # the scaled row before the beta add is held at eo too, so both it and the sum must fit
+    eo = _pow2_exp(np.maximum(np.abs(t), np.abs(t + b)).max(axis=-1) * (1 + 2 ** -10))
+    out = np.empty_like(x2)
+    for i in range(len(x2)):
+        c = norm_row(to_codes(x2[i], int(ex[i])), gc, bc, int(eo[i]), int(ex[i]), eg, eb, eps, rms)
+        out[i] = np.asarray(c, np.float64) / 32768 * 2.0 ** int(eo[i])
+    return out.reshape(shp)
 
 
 MASKED = -1e4
