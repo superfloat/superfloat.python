@@ -352,6 +352,8 @@ def library(mm: ChipMatmul | None = None, check: bool = False) -> dict:
             out[idx] = mm(A[idx], B[idx], s[idx], fmt.bits)
             total.kernel = mm.report.kernel
             total.launches += mm.report.launches
+            total.simulated += mm.report.simulated
+            total.packed, total.fallback = mm.report.packed, total.fallback or mm.report.fallback
         mm.report = total                              # every batch element's launches
         if check:
             ref, _ = _linalg.matmul_wide_codes(fmt, a, b, s, "v4.9.2")

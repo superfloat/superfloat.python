@@ -261,3 +261,12 @@ def test_fast_mode_catches_a_chip_that_disagrees(mm, monkeypatch):
 def test_fast_mode_rejects_a_bad_mode(mm):
     with pytest.raises(ValueError):
         C.ChipMatmul(sim=mm.chip, mode="quick")
+
+
+def test_library_report_counts_simulated_launches_across_a_batch(mm):
+    import sf
+    fast = C.ChipMatmul(sim=mm.chip, mode="fast", check_rate=0.0)
+    lib = C.library(fast)["matmul_wide"]
+    a, b = np.full((3, 8, 64), 50), np.full((3, 64, 16), 50)       # 3 batch elements, one launch shape
+    lib(sf.dtype("sf16")._fmt, a, b, 0)
+    assert len(fast.report.launches) == 3 and fast.report.simulated == 1
