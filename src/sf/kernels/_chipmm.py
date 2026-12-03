@@ -23,6 +23,21 @@ Codes are sign-magnitude, left-aligned in 16 bits (the SF8 unit takes the top
 byte).  At most 31 blocks a launch; a launch's x region never crosses 0x8000
 (the program's loop compare is signed).
 
+Packed weights (``packed="auto"``, the default): even widths below sf16 send
+each 8 weights of a column as n-bit codes in n/2 words, through the programs'
+packed (WLQ) path.  Same bits, fewer bus words: measured on superfloat.sim at
+K = 768, decode (gemv) 1.64x fewer cycles at sf8 and 1.21x at sf12, prefill
+(gemm) 1.29x at sf8.  sf16 stays unpacked (packing it is slower).
+
+The 64K-word window: one gemm block needs 8 x K activation words and 8 x K
+weight words, so above K of about 4,080 it does not fit.  Then the call runs
+as gemv, one token a block, with the same bits (an output depends only on its
+row, column and shift), up to K of about 7,260; tokens share a column tile's
+weights within a launch.  ``report.fallback`` says it happened.  Beyond that
+the program has to change (Alosh).  A window that holds one block uses one of
+the chip's four tiles, so deep layers also cost more cycles per MAC
+(GPT-2's K = 3072 layer: 4.06 against about 2.3).
+
 The programs are Superfloat's IP: they are imported from a superfloat.gpu
 checkout (``SUPERFLOAT_GPU``, or ``gpu=`` here), never copied into sf.
 """
@@ -78,6 +93,8 @@ def unit_for(bits: int) -> int:
 class Report:
     kernel: str = ""
     launches: list = field(default_factory=list)   # superfloat.sim's report per launch
+    packed: bool = False                           # weights went in packed (n/2 words per 8 values)
+    fallback: bool = False                         # several tokens ran as gemv: an 8-token gemm block did not fit
 
     @property
     def cycles(self) -> int:
@@ -88,10 +105,25 @@ class Report:
         return sum(r["data_reads"] for r in self.launches)
 
 
-def weight_words(W: np.ndarray) -> np.ndarray:
-    """A (K, 8) tile of operand words in WL order: chunk by chunk, rows K = 7 .. 0, each row's 8 columns
-    (kernels_v4.weight_words, unpacked; tests/test_chipmm.py checks they agree)."""
-    return W.reshape(-1, N, N)[:, ::-1, :].reshape(-1)
+def weight_words(W: np.ndarray, bits: int = 16, packed: bool = False) -> np.ndarray:
+    """A (K, 8) tile of operand words in the order the program loads them.
+
+    Unpacked: chunk by chunk, rows K = 7 .. 0, each row's 8 columns (WL order).  Packed (even widths, the
+    programs' WLQ path): per chunk, column c's 8 weights (rows 7 .. 0) as n-bit sign-magnitude codes, MSB
+    first, in n/2 words; the chunk's words go word 0 of every column, then word 1, ...  Both layouts equal
+    kernels_v4.weight_words (tests/test_chipmm.py)."""
+    W = np.asarray(W, dtype=np.int64)
+    rows = W.reshape(-1, N, N)[:, ::-1, :]                    # (chunks, rows 7..0, columns)
+    if not packed:
+        return rows.reshape(-1)
+    if bits % 2 or not 4 <= bits <= 16:
+        raise SFUnsupportedError(f"packed weights need an even width from 4 to 16, not sf{bits}")
+    codes = (rows >> (16 - bits)) & ((1 << bits) - 1)          # left-aligned word -> n-bit sign-magnitude
+    lanes = codes.transpose(0, 2, 1)                           # (chunks, column, 8 values)
+    bitarr = (lanes[..., None] >> np.arange(bits - 1, -1, -1)) & 1
+    bitarr = bitarr.reshape(lanes.shape[0], N, bits // 2, 16)  # 8 values x n bits = n/2 words
+    words = (bitarr << np.arange(15, -1, -1)).sum(-1)          # (chunks, column, word)
+    return words.transpose(0, 2, 1).reshape(-1)
 
 
 def act_words(A: np.ndarray) -> np.ndarray:
@@ -151,14 +183,26 @@ class ChipMatmul:
     are padded with zeros to whole tiles of 8.
     """
 
-    def __init__(self, gpu: str | None = None, sim=None, version: str = "v4.9.2") -> None:
+    def __init__(self, gpu: str | None = None, sim=None, version: str = "v4.9.2", packed="auto") -> None:
         self.K = _kernels(gpu)
         if sim is None:
             from ._chipsim import _chip_class
             sim = _chip_class()(version)
         self.chip = sim
         self.report = Report()
-        self._programs: dict = {}          # (gemv, Kp, unit, bits) -> program
+        self.packed = packed               # "auto": even widths below sf16 (sf16 packed is slower); or True / False
+        self._programs: dict = {}          # (gemv, Kp, unit, bits, packed) -> program
+
+    def _packs(self, bits: int) -> bool:
+        if self.packed == "auto":
+            return bits % 2 == 0 and bits < 16
+        if self.packed and bits % 2:
+            raise SFUnsupportedError(f"packed weights need an even width, not sf{bits}")
+        return bool(self.packed)
+
+    @staticmethod
+    def _one_block_fits(x_words: int, w_words: int, tm: int) -> bool:
+        return _Window().fits([(x_words, True), (w_words, False), (tm * N, False), (tm * N, False)])
 
     def __call__(self, a, w, shift, bits: int = 16) -> np.ndarray:
         a, w = np.asarray(a, dtype=np.int64), np.asarray(w, dtype=np.int64)
@@ -168,42 +212,52 @@ class ChipMatmul:
         s = np.broadcast_to(np.asarray(shift, dtype=np.int64), (M, Nc))
         if s.size and (s.min() < -32 or s.max() > 31):
             raise ValueError("POP shifts are -32..31")
-        unit, gemv = unit_for(bits), M == 1
+        unit, packed = unit_for(bits), self._packs(bits)
         lim = (1 << (bits - 1)) - 1
         for name, x in (("a", a), ("w", w)):
             if x.size and np.abs(x).max() > lim:
                 raise ValueError(f"{name} holds a code outside sf{bits}'s +-{lim}")
+        Kp = max(N, -(-K // N) * N)
+        w_words = Kp * N * bits // 16 if packed else Kp * N
+        # gemm (8 tokens a block) unless one block of it misses the 64K-word window: then gemv, one token a
+        # block, which gives the same bits (an output depends only on its row, column and shift)
+        gemv = M == 1 or not self._one_block_fits(Kp * N, w_words, N)
+        if not self._one_block_fits(Kp, w_words, 1):
+            raise SFUnsupportedError(f"one block of a {Kp}-deep matmul does not fit in the 64K-word window")
         tm = 1 if gemv else N
-        Mp, Kp, Np = -(-M // tm) * tm, max(N, -(-K // N) * N), -(-Nc // N) * N
+        Mp, Np = -(-M // tm) * tm, -(-Nc // N) * N
         A = np.zeros((Mp, Kp), np.int64); A[:M, :K] = a
         W = np.zeros((Kp, Np), np.int64); W[:K, :Nc] = w
         S = np.zeros((Mp, Np), np.int64); S[:M, :Nc] = s
         Aw, Ww = encode(A, bits), encode(W, bits)
         Kv = self.K
-        key = (gemv, Kp, unit, bits)
+        key = (gemv, Kp, unit, bits, packed)
         if key not in self._programs:
-            self._programs[key] = (Kv.gemv_program if gemv else Kv.gemm_program)(Kp, unit, bits)[0]
+            self._programs[key] = (Kv.gemv_program if gemv else Kv.gemm_program)(Kp, unit, bits, packed=packed)[0]
         prog = self._programs[key]
-        self.report = Report("gemv" if gemv else "gemm")
+        self.report = Report("gemv" if gemv else "gemm", packed=packed, fallback=gemv and M > 1)
         x_words = Kp * tm
         out = np.zeros((Mp, Np), np.int64)
         slots = (np.arange(tm)[:, None] << 8)                      # POP operand: slot t << 8 | (shift & 63)
-        blocks = [(m0, n0) for m0 in range(0, Mp, tm) for n0 in range(0, Np, N)]
+        if gemv:      # tokens share a column tile's weights within a launch (weights are 8x a token's words)
+            blocks = [(m0, n0) for n0 in range(0, Np, N) for m0 in range(0, Mp, tm)]
+        else:
+            blocks = [(m0, n0) for m0 in range(0, Mp, tm) for n0 in range(0, Np, N)]
         i = 0
         while i < len(blocks):
             win, wbase, xbase, placed = _Window(), {}, {}, []
             while i < len(blocks) and win.blocks < MAX_BLOCKS:
                 m0, n0 = blocks[i]
                 need = ([(x_words, True)] if m0 not in xbase else []) + \
-                       ([(Kp * N, False)] if n0 not in wbase else []) + [(tm * N, False)] * 2   # POP operands, outputs
+                       ([(w_words, False)] if n0 not in wbase else []) + [(tm * N, False)] * 2   # POP operands, outputs
                 if not win.fits(need):
                     break
                 if m0 not in xbase:                       # x first: low addresses, never across 0x8000
                     xbase[m0] = xb = win.alloc(x_words, no_cross=True)
                     win.put(xb, Aw[m0] if gemv else act_words(Aw[m0:m0 + N]))
                 if n0 not in wbase:
-                    wbase[n0] = wb = win.alloc(Kp * N)
-                    win.put(wb, weight_words(Ww[:, n0:n0 + N]))
+                    wbase[n0] = wb = win.alloc(w_words)
+                    win.put(wb, weight_words(Ww[:, n0:n0 + N], bits, packed))
                 sb, yb = win.alloc(tm * N), win.alloc(tm * N)
                 win.put(sb, ((S[m0:m0 + tm, n0:n0 + N] & 63) | slots).reshape(-1))
                 win.put(4 * win.blocks, [xbase[m0], wbase[n0], yb, sb])

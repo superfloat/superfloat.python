@@ -3,6 +3,23 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## The chip library: packed weights and the gemv fallback (3 Dec 2026)
+
+* `ChipMatmul(packed="auto")` (default) sends even widths below sf16 packed: n-bit codes, n/2 words per 8 weights of
+  a column, through the programs' packed path (Alosh's `gemv_program` / `gemm_program(..., packed=True)`).  Our NumPy
+  `weight_words(W, bits, packed=True)` equals `kernels_v4.weight_words` for sf4 to sf14.  Same bits; measured on
+  superfloat.sim (K = 768): gemv 1.64x fewer cycles at sf8, 1.21x at sf12; gemm 1.29x at sf8, 1.58x at sf4.  sf16
+  stays unpacked (0.95x packed).  This is what the width choosers already priced (cost table "weights_packed"), so the
+  chip path now delivers the cycles the width plans claim.  Activations packed too (the cost table's 1.82x at sf8
+  gemm) is not done: it uses a different stream layout.
+* The 64K-word window: one gemm block holds 8 x K activation and 8 x K weight words, so above K of about 4,080 it
+  does not fit.  `ChipMatmul` then runs the call as gemv (one token a block) with the same bits, ordering blocks by
+  column tile so tokens share the weights within a launch; `report.fallback` is set.  Works to K of about 7,260:
+  Qwen2.5-0.5B (4,864), TinyLlama (5,632), Qwen3-1.7B (6,144) and Gemma-3-1B (6,912) now fit.  Llama-3.2-1B and
+  SmolLM2-1.7B (8,192) and Qwen2.5-1.5B (8,960) still need a program change on Alosh's side.  Above K of about
+  2,000 a launch holds one block, so one tile of four works: GPT-2's K = 3072 layer costs 4.06 cycles per MAC
+  against about 2.3 elsewhere (measured).
+
 ## atreides-hw says when it ran on the host (hw_fallback, 3 Dec 2026)
 
 * Before: a built-in op on `atreides-hw` with no chip program attached (`HardwareAtreides.attach_library`) ran on
