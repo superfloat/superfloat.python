@@ -33,7 +33,7 @@ from .kernels import (HardwareAtreides, Kernel, LaunchResult, Limits, SimulatorA
                       arange, autotune, barrier, block_dim, block_idx, cdiv, constexpr, jit, kernel,
                       load, predicate, program_id, shared, store, synchronize, thread_idx, fori_loop)
 
-__version__ = "0.16.0"          # P·V prefix-invariant (V per key); the bias in the first POP exponent
+__version__ = "0.17.0"          # sft.run_on_chip, fast mode, packed weights, no silent host fallback, check_compiler
 
 # sf.sf4 .. sf.sf16
 globals().update({cls.__name__: cls for cls in DTYPES.values()})

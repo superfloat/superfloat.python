@@ -1,0 +1,74 @@
+---
+title: "Run on the chip model"
+description: "sft.run_on_chip: a PyTorch model on superfloat.sim, the cycle-accurate Atreides v4.9.2 model, in one call."
+---
+
+`sft.run_on_chip` runs a converted model with every wide matrix multiply on **superfloat.sim**, Superfloat's cycle-accurate model of the Atreides v4.9.2 chip. The model is checked against the chip's RTL in lockstep: every cycle, every bus transfer, every memory word. The output is bit-identical to running the same model on the host.
+
+```python
+import torch
+import sf.torch as sft
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("openai-community/gpt2")
+model = sft.convert(AutoModelForCausalLM.from_pretrained("openai-community/gpt2").eval(),
+                    "sf16", accumulate="wide")                 # the chip's MX engine
+ids = tok("The chip runs every matrix multiply of this", return_tensors="pt").input_ids[:, :8]
+
+out, report = sft.run_on_chip(model, ids)
+print(report)
+torch.equal(out.logits, model(ids).logits)                     # True: the same bits as the host
+```
+
+```
+ChipReport: superfloat.sim v4.9.2, mode 'fast'
+  115 chip calls, 3,309 launches (...), 2,717,563,679 cycles, 990,862,848 MACs (2.74 cycles/MAC)
+  54.35 s on the chip at 50 MHz for 8 tokens: 0.147 tokens/s
+  graph: 73 SF ops sent to the chip, 0 host-emulated, 540 other ops on the host, ...
+  on the host emulation (no chip program): add x77
+  largest shapes:
+    sf16 8x3072 @ 3072x768 (gemm): 12 calls, 920,184,192 cycles, 4.06 cycles/MAC
+    ...
+```
+
+## What runs where
+
+| On the chip model | On the host |
+|---|---|
+| Every linear layer, attention scores and P·V, the LM head (the chip's own gemm and gemv programs on the MX engine) | Embedding, the bias add after each matmul (exact SF arithmetic), residual adds, norms, softmax, GELU and SiLU, argmax |
+
+This is the split of Alosh's own GPT-2 run on the chip. The report lists the host-side SF ops (`add` is the bias add) and torch.compile's coverage.
+
+## Fast mode
+
+`mode="fast"` (default) runs each launch shape once on superfloat.sim and takes the bits of the other launches from sf's MX model, which equals the chip bit for bit. A launch's cycles depend only on its shape, not on the data, so the cycle counts stay exact. Every simulated launch, the first of each shape and a random 1% of the rest (`check_rate`), is compared with the MX model bit for bit, and a difference raises `SFDeviceError`. `mode="sim"` simulates every launch.
+
+On GPT-2 small with 256 tokens, fast mode took about a minute on a 2-core machine instead of hours, with exactly the same 90,266,901,106 cycles.
+
+## Reading the numbers
+
+- **The chip is bus-bound.** Atreides v4.9.2 has no on-chip memory for tensors: every weight and activation crosses the 16-bit pin bus at about 7.7 cycles a word. Most layers run at about 2.1 to 2.5 cycles per multiply-accumulate. The time on the chip is `cycles / clock_hz` (50 MHz by default, the 130 nm OpenFrame target), for the matmuls only.
+- **Packed weights.** Even widths below sf16 (sf4 to sf14) send weights packed, n bits each. Measured: decode (gemv) 1.64x fewer cycles at sf8 and 1.21x at sf12. sf16 is not packed.
+- **The 64K-word window.** One launch holds its weights and activations in the chip's 64K-word address space. Above a depth (K) of about 4,080, an 8-token block no longer fits, and sf runs one token at a time (gemv) with the same bits, up to K of about 7,260 (Qwen2.5-0.5B, TinyLlama, Qwen3-1.7B and Gemma-3-1B fit). Deeper layers (Llama-3.2-1B, SmolLM2-1.7B, Qwen2.5-1.5B) are refused until the chip's programs change. Layers above K of about 2,000 also use fewer of the chip's four tiles, so they cost more cycles per MAC (GPT-2's MLP down-projection: 4.06).
+
+## What it needs
+
+- A model converted with `accumulate="wide"`. A model that is not is refused.
+- superfloat.sim, built with the Python you run sf with, its `python/` folder on `PYTHONPATH`. It is Superfloat's SDK and is not on PyPI.
+- The chip's matmul programs: a superfloat.gpu checkout, named by `SUPERFLOAT_GPU` or `gpu=`.
+
+## Options
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `mode` | `"fast"` | `"fast"` or `"sim"` (every launch simulated) |
+| `clock_hz` | `50e6` | Chip clock for the reported time and tokens/s |
+| `tokens` | inferred | Token count for tokens/s (default: the size of an integer first argument such as `input_ids`) |
+| `check_rate` | `0.01` | Share of repeated launches also run on superfloat.sim and compared (fast mode) |
+| `gpu`, `sim`, `version` | | A superfloat.gpu checkout, a superfloat.sim `Chip` to use, the chip version (`"v4.9.2"`) |
+
+Extra positional and keyword arguments go to the model.
+
+## atreides-hw never pretends
+
+If you use `device="atreides-hw"` or `default_device="atreides-hw"` yourself without attaching the chip's programs, built-in ops run on the host emulation, and sf says so: `SFHostFallbackWarning` by default, or `sf.config(hw_fallback="raise")` to refuse. `run_on_chip` attaches and detaches the programs for you and reports what ran on the host instead of warning.
