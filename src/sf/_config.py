@@ -22,6 +22,12 @@
   builtins, compiled with the system C compiler).  Both are bit-identical.
 * ``kernel_device``: the target for a kernel launch whose arguments carry no
   device array (default ``"atreides-sim"``).
+* ``hw_fallback``: what ``atreides-hw`` does with a built-in op (matmul, add,
+  ...) that has no chip program attached: ``"warn"`` (default:
+  ``SFHostFallbackWarning``, then run it on the host emulation, same bits, no
+  chip cycles), ``"raise"`` (refuse with ``SFDeviceError``) or ``"ignore"``.
+  Attach chip programs with ``sf.kernels._chipmm.library()`` or use
+  ``sft.run_on_chip``.
 
 ``sf.config(...)`` applies for the rest of the context; ``with
 sf.config(...)`` scopes it; as a decorator it wraps plain and ``async``
@@ -45,6 +51,7 @@ _DEFAULTS: Mapping[str, object] = MappingProxyType({
     "default_device": "atreides",
     "kernel_backend": "interp",
     "kernel_device": "atreides-sim",
+    "hw_fallback": "warn",
 })
 _KEYS = tuple(_DEFAULTS)
 _CHOICES = {
@@ -52,6 +59,7 @@ _CHOICES = {
     "suspect": ("raise", "warn", "verify", "ignore"),
     "status": ("scan", "replay"),
     "kernel_backend": ("interp", "c"),
+    "hw_fallback": ("warn", "raise", "ignore"),
 }
 
 _state: contextvars.ContextVar[Mapping[str, object]] = contextvars.ContextVar(

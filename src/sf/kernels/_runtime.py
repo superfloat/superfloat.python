@@ -18,13 +18,14 @@ from __future__ import annotations
 import inspect
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .. import _config, _device, _errstate
 from .._array import SFArray
-from .._errors import (SFCompileError, SFDeviceError, SFDeviceOverflowWarning, SFLaunchError, SFTypeError,
+from .._errors import (SFCompileError, SFDeviceError, SFDeviceOverflowWarning, SFHostFallbackWarning, SFLaunchError, SFTypeError,
                        SFUnsupportedError)
 from .._scalar import SFScalar
 from .._status import SFStatus
@@ -177,9 +178,20 @@ class HardwareAtreides(KernelDevice):
         programs).  ``None`` detaches.  Ops not in it keep the host emulation."""
         cls._library = dict(ops) if ops else None
 
+    host_fallbacks: dict = {}               # op -> calls that ran on the host emulation (no chip program)
+
     def run(self, op, fmt, *operands, **kw):
         lib = self._library
         if lib is None or op not in lib:
+            policy = _config.get("hw_fallback")
+            msg = (f"atreides-hw has no chip program for {op!r}: it ran on the host emulation (the chip's bits, "
+                   f"but no chip cycles). Attach the chip library (sf.kernels._chipmm.library()) or use "
+                   f"sft.run_on_chip; sf.config(hw_fallback='ignore') silences this.")
+            if policy == "raise":
+                raise SFDeviceError(msg)
+            HardwareAtreides.host_fallbacks[op] = HardwareAtreides.host_fallbacks.get(op, 0) + 1
+            if policy == "warn":
+                warnings.warn(msg, SFHostFallbackWarning, stacklevel=2)
             return super().run(op, fmt, *operands, **kw)
         self.launches += 1
         return np.asarray(lib[op](fmt, *operands, **kw), dtype=np.int64), None   # the chip has no event flags

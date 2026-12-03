@@ -49,6 +49,7 @@ Runtime options for the device path. A plain call sets them for the thread; as a
 | `offload_threshold` | int or `None` | `None` | host ops above this size run on `default_device` |
 | `default_device` | name | `"atreides"` | target for offload and the compile backend |
 | `kernel_backend` | `interp`, `c` | `interp` | Stage 3 simulator backend |
+| `hw_fallback` | `warn`, `raise`, `ignore` | `warn` | when `atreides-hw` has no chip program for a built-in op and runs it on the host emulation |
 
 Invalid values raise `ValueError`. See [Configuration](/arrays/configuration) for the semantics.
 
