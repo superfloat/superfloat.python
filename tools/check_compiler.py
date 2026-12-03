@@ -158,6 +158,7 @@ def main(argv=None) -> int:
     only = set(a.only.split(",")) if a.only else ({"axpy"} if a.fake else None)
     if only:
         folders = [f for f in folders if f.name in only]
+    saved_env, saved_cache = os.environ.get("FAKE_COMPILE_LAUNCH"), D._CACHE_DIR
     if a.fake:
         compiler = FAKE
         os.environ.setdefault("FAKE_COMPILE_LAUNCH", json.dumps({"lanes_per_program": 8, "threads_per_program": 8}))
@@ -171,9 +172,16 @@ def main(argv=None) -> int:
         print(f"version:  unavailable ({type(e).__name__}: {e})")
     print(f"target:   {a.target}\n")
 
-    with tempfile.TemporaryDirectory() as cache:
-        D._CACHE_DIR = cache                       # never reuse a stale compile while checking
-        results = [check_one(f, compiler, a.target, cache, a.no_sim) for f in folders]
+    try:
+        with tempfile.TemporaryDirectory() as cache:
+            D._CACHE_DIR = cache                   # never reuse a stale compile while checking
+            results = [check_one(f, compiler, a.target, cache, a.no_sim) for f in folders]
+    finally:                                       # leave the process as it was (main() is also called from tests)
+        D._CACHE_DIR = saved_cache
+        if saved_env is None:
+            os.environ.pop("FAKE_COMPILE_LAUNCH", None)
+        else:
+            os.environ["FAKE_COMPILE_LAUNCH"] = saved_env
 
     w = max([len(r["kernel"]) for r in results] + [6])
     print(f"{'kernel':<{w}}  result   stage     words  launches        cycles  outputs")
