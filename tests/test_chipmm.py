@@ -226,3 +226,38 @@ def test_too_deep_for_gemv_is_refused(mm):
     import sf
     with pytest.raises(sf.SFUnsupportedError, match="does not fit in the 64K-word window"):
         mm(np.zeros((2, 7264), int), np.zeros((7264, 8), int), 0, 16)
+
+
+# --- fast mode: bits from the MX model, cycles from one simulated launch per shape --------------
+
+@pytest.mark.parametrize("bits", [16, 8])
+def test_fast_mode_gives_the_same_bits_and_cycles_as_full_simulation(mm, bits):
+    rng = np.random.default_rng(bits + 40)
+    lim = 2 ** (bits - 1) - 1
+    full = C.ChipMatmul(sim=mm.chip, mode="sim")
+    fast = C.ChipMatmul(sim=mm.chip, mode="fast", check_rate=0.0)
+    for M, K, Nc in [(1, 512, 64), (16, 768, 520), (1, 512, 64), (8, 3072, 16), (16, 768, 520)]:
+        a, w = rng.integers(-lim, lim + 1, (M, K)), rng.integers(-lim, lim + 1, (K, Nc))
+        s = rng.integers(-10, 2, (M, Nc))
+        want = full(a, w, s, bits)
+        got = fast(a, w, s, bits)
+        assert np.array_equal(got, want)
+        assert fast.report.cycles == full.report.cycles and len(fast.report.launches) == len(full.report.launches)
+        assert fast.report.simulated <= full.report.simulated
+    assert fast.report.simulated == 0            # the last call's shapes were all seen before
+
+
+def test_fast_mode_catches_a_chip_that_disagrees(mm, monkeypatch):
+    import sf
+    fast = C.ChipMatmul(sim=mm.chip, mode="fast", check_rate=1.0)
+    a, w = np.full((1, 64), 100), np.full((64, 8), 100)
+    fast(a, w, 0, 16)                              # agrees
+    real = mm.chip.memory
+    monkeypatch.setattr(mm.chip, "memory", lambda: real() ^ 1)    # every word off by one bit
+    with pytest.raises(sf.SFDeviceError, match="fast mode check"):
+        fast(a, w, 0, 16)
+
+
+def test_fast_mode_rejects_a_bad_mode(mm):
+    with pytest.raises(ValueError):
+        C.ChipMatmul(sim=mm.chip, mode="quick")
