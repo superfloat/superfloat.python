@@ -3,6 +3,9 @@
     python tools/check_compiler.py --compiler "superfloat-compile"        # every kernel in examples/sfir/
     python tools/check_compiler.py --compiler ./build/superfloat-compile --only axpy,add
     python tools/check_compiler.py --fake                                 # self-test with the stand-in compiler
+    python tools/check_compiler.py --compiler "superfloat-compile" --no-sim runs/   # no superfloat.sim here:
+                    # stages 1 to 4, then one run file per kernel for someone with superfloat.sim to run:
+                    #   python tools/make_chip_run.py --sim runs/<kernel>.run.json
 
 For each example (examples/sfir/<name>/: kernel.sfir.json, inputs.json, expected.json) it runs six stages and
 stops at the first that fails:
@@ -15,7 +18,8 @@ stops at the first that fails:
   5. run       superfloat.sim (Atreides v4.9.2, cycle-accurate) runs every launch to DONE
   6. bits      every output code equals expected.json (sf's host reference), bit for bit
 
-A kernel passes only if all six do.  Exit code 0 when every kernel passes.  --json FILE writes the
+A kernel passes only if all six do.  With --no-sim the last two stages are left to whoever has superfloat.sim:
+each kernel that gets through stage 4 is written as a run file (program, memory, launches, expected words).  Exit code 0 when every kernel passes.  --json FILE writes the
 results for CI.  Needs superfloat.sim importable (its python/ folder on PYTHONPATH, built for this
 Python).  The compiler is called as agreed on 22 Nov: `<cmd> --target=<target>`, SF IR on stdin,
 kernel file on stdout, errors as `file:line: error: ...` on stderr.
@@ -57,7 +61,11 @@ def _inputs(spec: dict):
     return buffers, scalars
 
 
-def check_one(folder: Path, compiler: str, target: str, cache: str) -> dict:
+class _Planned(Exception):
+    """Raised by the --no-sim runner once the run file is written."""
+
+
+def check_one(folder: Path, compiler: str, target: str, cache: str, no_sim: str | None = None) -> dict:
     name = folder.name
     res = {"kernel": name, "passed": False, "failed_stage": None, "error": None,
            "program_words": None, "launches": None, "cycles": None, "outputs_checked": 0, "outputs_wrong": None}
@@ -81,18 +89,30 @@ def check_one(folder: Path, compiler: str, target: str, cache: str) -> dict:
         spec = json.loads((folder / "inputs.json").read_text())
         expected = json.loads((folder / "expected.json").read_text())["outputs"]
         buffers, scalars = _inputs(spec)
-        from sf.kernels._chipsim import SuperfloatSimRunner
-        runner = SuperfloatSimRunner()
         stage_box = {"stage": "plan"}
+        if no_sim:
+            def run(plan):
+                want = {n: (v["codes"] if "codes" in v else v["values"]) for n, v in expected.items()}
+                path = Path(no_sim) / f"{name}.run.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(D.to_run_file(plan, expected=want), indent=1) + "\n")
+                res["run_file"], res["launches"] = str(path), len(plan.launches)
+                raise _Planned
+        else:
+            from sf.kernels._chipsim import SuperfloatSimRunner
+            runner = SuperfloatSimRunner()
 
-        def run(plan):
-            stage_box["stage"] = "run"
-            return runner(plan)
+            def run(plan):
+                stage_box["stage"] = "run"
+                return runner(plan)
 
         drv = D.AtreidesDriver(runner=run, target=target, compiler=compiler)
         grid = tuple(spec["grid"]) + (1,) * (3 - len(spec["grid"]))
         try:
             drv.launch(ir, grid, (1, 1, 1), buffers, scalars)
+        except _Planned:
+            res["planned_only"] = True
+            return res
         finally:
             stage = stage_box["stage"]
         res["launches"], res["cycles"] = len(runner.launches), runner.cycles
@@ -124,12 +144,15 @@ def main(argv=None) -> int:
     ap.add_argument("--examples", default=str(ROOT / "examples" / "sfir"))
     ap.add_argument("--only", help="comma-separated kernel names")
     ap.add_argument("--json", help="write the results here")
+    ap.add_argument("--no-sim", metavar="DIR", help="no superfloat.sim here: stop after stage 4 and write run files to DIR")
     a = ap.parse_args(argv)
 
-    try:
-        import superfloat_sim  # noqa: F401
-    except ImportError:
-        sys.exit("superfloat.sim is not importable: build it with this Python and put its python/ folder on PYTHONPATH")
+    if not a.no_sim:
+        try:
+            import superfloat_sim  # noqa: F401
+        except ImportError:
+            sys.exit("superfloat.sim is not importable: build it with this Python and put its python/ folder on "
+                     "PYTHONPATH, or use --no-sim DIR to stop after stage 4 and write run files")
 
     folders = sorted(p for p in Path(a.examples).iterdir() if (p / "kernel.sfir.json").exists())
     only = set(a.only.split(",")) if a.only else ({"axpy"} if a.fake else None)
@@ -150,25 +173,31 @@ def main(argv=None) -> int:
 
     with tempfile.TemporaryDirectory() as cache:
         D._CACHE_DIR = cache                       # never reuse a stale compile while checking
-        results = [check_one(f, compiler, a.target, cache) for f in folders]
+        results = [check_one(f, compiler, a.target, cache, a.no_sim) for f in folders]
 
     w = max([len(r["kernel"]) for r in results] + [6])
-    print(f"{'kernel':<{w}}  result  stage     words  launches        cycles  outputs")
+    print(f"{'kernel':<{w}}  result   stage     words  launches        cycles  outputs")
     for r in results:
-        ok = "PASS" if r["passed"] else "FAIL"
-        stage = "" if r["passed"] else r["failed_stage"]
+        ok = "PASS" if r["passed"] else ("PLANNED" if r.get("planned_only") else "FAIL")
+        stage = "" if r["passed"] or r.get("planned_only") else r["failed_stage"]
         words = r["program_words"] if r["program_words"] is not None else "-"
         launches = r["launches"] if r["launches"] is not None else "-"
         cycles = f"{r['cycles']:,}" if r["cycles"] is not None else "-"
         outs = f"{r['outputs_checked'] - (r['outputs_wrong'] or 0)}/{r['outputs_checked']}" if r["outputs_checked"] else "-"
-        print(f"{r['kernel']:<{w}}  {ok:<6}  {stage:<8}  {words!s:>5}  {launches!s:>8}  {cycles:>12}  {outs}")
+        print(f"{r['kernel']:<{w}}  {ok:<7}  {stage:<8}  {words!s:>5}  {launches!s:>8}  {cycles:>12}  {outs}")
     for r in results:
-        if not r["passed"]:
+        if r.get("planned_only"):
+            print(f"\n{r['kernel']}: stages 1 to 4 pass; run it on superfloat.sim with:  "
+                  f"python tools/make_chip_run.py --sim {r['run_file']}")
+        elif not r["passed"]:
             print(f"\n{r['kernel']} failed at '{r['failed_stage']}': {r['error']}")
     n = sum(r["passed"] for r in results)
-    print(f"\n{n} of {len(results)} kernels pass all six stages")
+    planned = sum(bool(r.get("planned_only")) for r in results)
+    print(f"\n{n} of {len(results)} kernels pass all six stages" + (f"; {planned} pass stages 1 to 4 (run files written)" if planned else ""))
     if a.json:
         Path(a.json).write_text(json.dumps({"compiler": compiler, "target": a.target, "results": results}, indent=1) + "\n")
+    if a.no_sim:
+        return 0 if results and planned == len(results) else 1
     return 0 if results and n == len(results) else 1
 
 

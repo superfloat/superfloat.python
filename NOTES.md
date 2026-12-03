@@ -11,6 +11,8 @@ them. Each one is a single place to change if the team decides differently.
   parameter block, launch rule), plan (`plan_launch` with the example's inputs and grid), run (every launch on
   superfloat.sim) and bits (every output code equal to expected.json, sf's host reference).  Exit code 0 only
   when every kernel passes; `--json` writes the results for CI; `--fake` self-tests with the stand-in compiler.
+  `--no-sim DIR` is for a machine without superfloat.sim (it is private): stages 1 to 4, then a run file per
+  kernel that someone with the simulator checks with `python tools/make_chip_run.py --sim DIR/<kernel>.run.json`.
   A fresh compile cache is used each run, so a stale kernel file is never reused.
 * This is the finish line for the compiler's first milestone: all six examples PASS.  The six need 16 of the
   47 ops (param, const, program_id, arange, iadd, imul, icmp, load, store, add, fma, reshape, broadcast, dot,

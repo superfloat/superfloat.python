@@ -68,3 +68,12 @@ def test_a_missing_compiler_is_reported_not_raised(tmp_path, monkeypatch):
 
 def test_the_command_line_self_test_passes():
     assert CC.main(["--fake"]) == 0
+
+
+def test_no_sim_writes_a_run_file_that_superfloat_sim_then_passes(fake, tmp_path):
+    from sf.kernels import _driver as D
+    from sf.kernels._chipsim import SuperfloatSimRunner
+    r = CC.check_one(AXPY, fake, D.DEFAULT_TARGET, None, no_sim=str(tmp_path / "runs"))
+    assert r.get("planned_only") and not r["passed"], r
+    run = json.loads(Path(r["run_file"]).read_text())
+    assert D.check_dump(run, SuperfloatSimRunner()(D.from_run_file(run))) == []
