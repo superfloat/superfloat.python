@@ -631,6 +631,8 @@ class AtreidesDriver:
     """
 
     def __init__(self, runner, target: str = DEFAULT_TARGET, options=(), compiler=None) -> None:
+        import threading
+        self._lock = threading.Lock()         # one launch at a time: the chip (and its runner) is one device
         self.runner = runner
         self.target = target
         self.options = tuple(options)
@@ -638,6 +640,10 @@ class AtreidesDriver:
         self.last_plan: LaunchPlan | None = None
 
     def launch(self, ir, grid, block, buffers, scalars):
+        with self._lock:
+            return self._launch(ir, grid, block, buffers, scalars)
+
+    def _launch(self, ir, grid, block, buffers, scalars):
         from ._interp import Counters
         kernel = compile_kernel(ir, self.target, self.options, self.compiler)
         args = {}
