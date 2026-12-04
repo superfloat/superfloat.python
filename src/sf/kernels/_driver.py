@@ -265,6 +265,7 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     buffers: dict[str, Buffer] = {}
     offset_slot = None
     scratch = None
+    spills: list = []
     def refuse(msg):
         raise SFLaunchError(f"{k['kernel']}: {msg}")
     rule = _launch_rule(k, default_lanes, refuse)
@@ -282,6 +283,9 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
             continue
         if kind == "scratch":                           # off-chip scratch: allocated after the buffers, below
             scratch = (addr, int(s.get("words_per_program", 0)))
+            continue
+        if kind == "spill":                             # an off-chip spill slot: allocated after the buffers
+            spills.append((addr, int(s.get("words", 256))))
             continue
         v = args[name]
         if kind == "ptr":
@@ -369,6 +373,14 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
                                 f"do not fit below {below:#06x} after the buffers (free from {nxt:#06x})")
         memory[scratch[0]] = nxt
         nxt += need
+    for addr, words in spills:
+        # registers the compiler could not keep on the chip: one word per chip thread of a launch, reused by
+        # every launch (they run one after another)
+        if nxt + words > below:
+            raise SFLaunchError(f"{k['kernel']}: {words} words of off-chip spill do not fit below {below:#06x} "
+                                f"after the buffers (free from {nxt:#06x})")
+        memory[addr] = nxt
+        nxt += words
     return LaunchPlan(k["kernel"], list(k["program"]["words"]), memory, buffers, launches,
                       k.get("target", {}).get("isa"), grid, lanes)
 
