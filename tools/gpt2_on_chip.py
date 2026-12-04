@@ -49,6 +49,9 @@ def main(argv=None) -> int:
                     help="softmax / GELU on sf's integer definitions (still on the host)")
     ap.add_argument("--no-check", action="store_true", help="do not also check each chip call on the host")
     ap.add_argument("--out", help="write the result as JSON here")
+    ap.add_argument("--mode", choices=["sim", "fast"], default="sim",
+                    help="compiled kernels: simulate every piece, or each shape once (bits of the rest on the host)")
+    ap.add_argument("--cache", help="compiled kernels: keep simulated pieces here (a long run can be resumed)")
     ap.add_argument("--kernels", choices=["hand", "compiled"], default="hand",
                     help="the chip's hand-written gemv / gemm programs, or an sf kernel compiled by SF_COMPILER")
     a = ap.parse_args(argv)
@@ -63,7 +66,7 @@ def main(argv=None) -> int:
         sys.exit(f"WikiText-2 test has {ids.shape[1]:,} tokens: {a.windows} windows of {a.tokens} do not fit")
     if a.kernels == "compiled":
         from sf.kernels import _sfccmm
-        mm = _sfccmm.SfccMatmul()
+        mm = _sfccmm.SfccMatmul(mode=a.mode, cache_dir=a.cache)
         inner = _sfccmm.library(mm, check=not a.no_check)["matmul_wide"]
     else:
         mm = C.ChipMatmul()
@@ -78,6 +81,7 @@ def main(argv=None) -> int:
         return out
 
     res = dict(model=MODEL, dtype=a.dtype, nonlinear=a.nonlinear, tokens_per_window=a.tokens, kernels=a.kernels,
+               mode=a.mode if a.kernels == "compiled" else "hand default",
                windows=[])
     nll = {"host": 0.0, "chip": 0.0}
     n = 0

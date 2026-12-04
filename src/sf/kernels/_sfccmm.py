@@ -15,6 +15,8 @@ its shift, so the pieces give the same bits as one big launch.
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 
 import sf
@@ -43,7 +45,20 @@ def mm_wide_tile(a, b, s, out, N, K: sf.constexpr, BM: sf.constexpr, BN: sf.cons
 class SfccMatmul:
     """``mm(a, w, shift, bits) -> codes`` for 2-D code arrays, like ``_chipmm.ChipMatmul``."""
 
-    def __init__(self, compiler: str | None = None, version: str = "v4.9.2", sim=None) -> None:
+    def __init__(self, compiler: str | None = None, version: str = "v4.9.2", sim=None, mode: str = "sim",
+                 check_rate: float = 0.01, cache_dir: str | None = None, seed: int = 0) -> None:
+        """``mode="sim"``: every piece runs on superfloat.sim.  ``mode="fast"`` (as ``ChipMatmul``): the first
+        piece of each shape runs on superfloat.sim and its cycles stand for later pieces of that shape (the
+        program has no data-dependent branches); a later piece's bits come from the host MX model, except a
+        ``check_rate`` sample that runs on superfloat.sim too and must match.  ``cache_dir``: keep each
+        simulated piece's result there (keyed by the compiler, the shape and the operand bytes), so a long
+        full simulation can be resumed."""
+        import random
+        if mode not in ("sim", "fast"):
+            raise ValueError(f"mode must be 'sim' or 'fast', not {mode!r}")
+        self.mode, self.check_rate, self.cache_dir = mode, float(check_rate), cache_dir
+        self._rng = random.Random(seed)
+        self._cycles: dict = {}                         # fast mode: piece shape -> superfloat.sim's launch reports
         from ._chipsim import SuperfloatSimRunner
         from ._driver import AtreidesDriver
         if version != "v4.9.2":
@@ -96,11 +111,30 @@ class SfccMatmul:
                     A = sf.from_codes(Ap.reshape(-1), fmt, device="atreides-hw")
                     W = sf.from_codes(Wp.reshape(-1), fmt, device="atreides-hw")
                     O = sf.zeros(mp * np_, dtype=fmt, device="atreides-hw")
-                    with sf.errstate(all="ignore"):
-                        mm_wide_tile[(np_ // BN, mp // BM)](A, W, Sp.reshape(-1), O, np_, K=K, BM=BM, BN=BN)
-                    out[r0:r0 + m, c0:c0 + n] = np.asarray(O.codes).reshape(mp, np_)[:m, :n]
-                    self.report.launches += list(self.driver.runner.launches)
-                    self.report.simulated += len(self.driver.runner.launches)
+                    shape = (K, mp, np_, bits)
+                    if self.mode == "fast" and shape in self._cycles and self._rng.random() >= self.check_rate:
+                        from .. import _linalg
+                        piece, _ = _linalg.matmul_wide_codes(fmt, Ap, Wp, Sp, "v4.9.2")
+                        out[r0:r0 + m, c0:c0 + n] = piece[:m, :n]
+                        self.report.launches += [dict(r) for r in self._cycles[shape]]
+                        continue
+                    got = self._cached(shape, Ap, Wp, Sp)
+                    if got is None:
+                        with sf.errstate(all="ignore"):
+                            mm_wide_tile[(np_ // BN, mp // BM)](A, W, Sp.reshape(-1), O, np_, K=K, BM=BM, BN=BN)
+                        got = (np.asarray(O.codes).reshape(mp, np_), [dict(r) for r in self.driver.runner.launches])
+                        self._store(shape, Ap, Wp, Sp, got)
+                    piece, reports = got
+                    if self.mode == "fast" and shape in self._cycles:
+                        from .. import _linalg
+                        from .._errors import SFDeviceError
+                        ref, _ = _linalg.matmul_wide_codes(fmt, Ap, Wp, Sp, "v4.9.2")
+                        if not np.array_equal(piece, ref):
+                            raise SFDeviceError(f"a sampled compiled piece {shape} differs from the host MX model")
+                    self._cycles.setdefault(shape, reports)
+                    out[r0:r0 + m, c0:c0 + n] = piece[:m, :n]
+                    self.report.launches += reports
+                    self.report.simulated += len(reports)
         finally:
             HardwareAtreides._driver = old
             if own:
@@ -108,6 +142,48 @@ class SfccMatmul:
             else:
                 del dev.limits                            # back to the class's Limits()
         return out
+
+
+    def _key(self, shape, *arrays) -> str:
+        import hashlib
+        h = hashlib.sha256(repr((shape, self.driver.target, _compiler_version(self.driver.compiler))).encode())
+        for x in arrays:
+            h.update(np.ascontiguousarray(x, dtype=np.int64).tobytes())
+        return h.hexdigest()[:32]
+
+    def _cached(self, shape, *arrays):
+        if not self.cache_dir:
+            return None
+        import os
+        import pickle
+        f = os.path.join(self.cache_dir, self._key(shape, *arrays) + ".pkl")
+        if not os.path.exists(f):
+            return None
+        with open(f, "rb") as fh:
+            return pickle.load(fh)
+
+    def _store(self, shape, Ap, Wp, Sp, got) -> None:
+        if not self.cache_dir:
+            return
+        import os
+        import pickle
+        os.makedirs(self.cache_dir, exist_ok=True)
+        f = os.path.join(self.cache_dir, self._key(shape, Ap, Wp, Sp) + ".pkl")
+        with open(f + ".tmp", "wb") as fh:
+            pickle.dump(got, fh)
+        os.replace(f + ".tmp", f)
+
+
+@functools.lru_cache(maxsize=None)
+def _compiler_version(compiler) -> str:
+    """The compiler's --version line (part of the cache key: a new compiler never reuses old results)."""
+    import os
+    import subprocess
+    cmd = compiler or os.environ.get("SF_COMPILER", "superfloat-compile")
+    try:
+        return subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except Exception:  # noqa: BLE001
+        return cmd
 
 
 def library(mm: SfccMatmul | None = None, check: bool = False) -> dict:

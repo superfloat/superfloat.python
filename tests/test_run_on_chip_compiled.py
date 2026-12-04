@@ -59,10 +59,24 @@ def test_gpt2_tiny_runs_on_compiled_kernels_bit_identical():
     ids = torch.randint(0, 96, (1, 12))
     with torch.no_grad():
         host = model(ids).logits
-    out, rep = sft.run_on_chip(model, ids, kernels="compiled")
+    out, rep = sft.run_on_chip(model, ids, kernels="compiled", mode="sim")
     assert torch.equal(out.logits, host)
     assert rep.calls >= 13 and rep.cycles > 0 and rep.simulated == rep.launches
     assert rep.graph["on_chip"] > 0 and rep.graph["host_emulated"] == 0
+    fast_out, fast = sft.run_on_chip(model, ids, kernels="compiled")              # mode="fast", the default
+    assert torch.equal(fast_out.logits, host)
+    assert fast.cycles == rep.cycles and fast.launches == rep.launches and fast.simulated < fast.launches
+
+
+def test_cache_resumes_a_simulation(tmp_path):
+    rng = np.random.default_rng(11)
+    a, b, s = rng.integers(-999, 999, (9, 24)), rng.integers(-999, 999, (24, 20)), rng.integers(-8, 8, (9, 20))
+    first = _sfccmm.SfccMatmul(cache_dir=str(tmp_path))
+    out1 = first(a, b, s)
+    assert first.report.simulated > 0 and any(tmp_path.iterdir())
+    again = _sfccmm.SfccMatmul(cache_dir=str(tmp_path))
+    again.driver.runner = None                                       # nothing may run: every piece is cached
+    assert np.array_equal(again(a, b, s), out1) and again.report.cycles == first.report.cycles
 
 
 def test_unknown_kernels_choice():

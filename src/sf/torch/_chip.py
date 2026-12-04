@@ -122,7 +122,7 @@ def run_on_chip(model: torch.nn.Module, *args, mode: str = "fast", clock_hz: flo
                                  "sft.convert(model, \"sf16\", accumulate=\"wide\")")
     if kernels == "compiled":
         from ..kernels import _sfccmm
-        mm = _sfccmm.SfccMatmul(compiler=compiler, version=version, sim=sim)
+        mm = _sfccmm.SfccMatmul(compiler=compiler, version=version, sim=sim, mode=mode, check_rate=check_rate)
         inner = _sfccmm.library(mm)["matmul_wide"]
     else:
         mm = _chipmm.ChipMatmul(gpu=gpu, sim=sim, version=version, mode=mode, check_rate=check_rate)
