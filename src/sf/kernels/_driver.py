@@ -264,6 +264,7 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     memory: dict[int, int] = {}
     buffers: dict[str, Buffer] = {}
     offset_slot = None
+    scratch = None
     def refuse(msg):
         raise SFLaunchError(f"{k['kernel']}: {msg}")
     rule = _launch_rule(k, default_lanes, refuse)
@@ -278,6 +279,9 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
             continue
         if kind == "dump":                              # a word the kernel writes masked-off stores to; never read
             memory[addr] = 0
+            continue
+        if kind == "scratch":                           # off-chip scratch: allocated after the buffers, below
+            scratch = (addr, int(s.get("words_per_program", 0)))
             continue
         v = args[name]
         if kind == "ptr":
@@ -355,6 +359,15 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
                 writes[a0] = _int_word(x0, "axis 0 index")
                 writes[a1] = _int_word(y, "axis 1 index")
                 launches.append(Launch(count * tpp, first_block, writes))
+    if scratch is not None:
+        # a region of words_per_program for every program one launch runs at once (launches run one after
+        # another, so regions are reused); the kernel finds its own from its block index
+        need = scratch[1] * per_launch
+        if nxt + need > below:
+            raise SFLaunchError(f"{k['kernel']}: {scratch[1]} words of scratch for each of {per_launch} programs "
+                                f"do not fit below {below:#06x} after the buffers (free from {nxt:#06x})")
+        memory[scratch[0]] = nxt
+        nxt += need
     return LaunchPlan(k["kernel"], list(k["program"]["words"]), memory, buffers, launches,
                       k.get("target", {}).get("isa"), grid, lanes)
 
