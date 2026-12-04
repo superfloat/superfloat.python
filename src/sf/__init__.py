@@ -24,6 +24,7 @@ from ._errors import *            # noqa: F401,F403
 from ._errors import __all__ as _errors_all
 from ._errstate import errstate, geterr, seterr
 from ._format import FORMATS, MAX_BITS, MIN_BITS, SFFormat
+from . import mifq                 # MIFQ streams: packed sfN codes as the MX engine reads them (v4.10 BW)
 from . import _intops as intops   # integer exp, softmax, GELU, SiLU, reciprocal, rsqrt (bit-exact reference)
 from ._functions import *         # noqa: F401,F403
 from ._functions import __all__ as _functions_all
