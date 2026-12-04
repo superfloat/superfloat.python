@@ -113,6 +113,7 @@
             "group": "PyTorch (Stage 2)",
             "pages": [
               "guides/pytorch",
+              "guides/chip",
               "reference/torch",
               "tours/stage_2_tour"
             ]

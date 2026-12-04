@@ -43,5 +43,8 @@ A shift outside -32 to 31 on a live lane is a device fault (`SFDeviceError`).
 There is also a CUDA-style `@sf.kernel` with `thread_idx`, shared memory and
 barriers. Kernels run on a simulator today (`atreides-sim`) which has two
 independent back ends, a Python interpreter and generated C, that must agree
-bit for bit. `atreides-hw` is reserved for the real chip and waits for its
-driver.
+bit for bit. On `atreides-hw` a kernel goes through the Atreides driver
+(built): SF IR JSON, then the compiler (`superfloat-compile`, in progress), then
+the chip. Until the compiler is ready, `atreides-hw` kernels stop with "the
+Atreides compiler is not installed"; `python tools/check_compiler.py` is the
+end-to-end check the compiler has to pass. User kernels run at sf16.
