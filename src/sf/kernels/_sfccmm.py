@@ -46,7 +46,7 @@ class SfccMatmul:
     """``mm(a, w, shift, bits) -> codes`` for 2-D code arrays, like ``_chipmm.ChipMatmul``."""
 
     def __init__(self, compiler: str | None = None, version: str = "v4.9.2", sim=None, mode: str = "sim",
-                 check_rate: float = 0.01, cache_dir: str | None = None, seed: int = 0) -> None:
+                 check_rate: float = 0.01, cache_dir: str | None = None, seed: int = 0, runner=None) -> None:
         """``mode="sim"``: every piece runs on superfloat.sim.  ``mode="fast"`` (as ``ChipMatmul``): the first
         piece of each shape runs on superfloat.sim and its cycles stand for later pieces of that shape (the
         program has no data-dependent branches); a later piece's bits come from the host MX model, except a
@@ -63,7 +63,9 @@ class SfccMatmul:
         from ._driver import AtreidesDriver
         if version != "v4.9.2":
             raise SFUnsupportedError(f"superfloat.sim models v4.9.2 only; asked for {version}")
-        self.driver = AtreidesDriver(runner=SuperfloatSimRunner(sim) if sim is not None else SuperfloatSimRunner(),
+        if runner is None:                              # ``runner``: any AtreidesDriver runner (e.g. the RTL's)
+            runner = SuperfloatSimRunner(sim) if sim is not None else SuperfloatSimRunner()
+        self.driver = AtreidesDriver(runner=runner,
                                      target=f"atreides-{version}", compiler=compiler)
         self.report = Report(kernel="sfcc mm_wide_tile")
 
@@ -146,7 +148,8 @@ class SfccMatmul:
 
     def _key(self, shape, *arrays) -> str:
         import hashlib
-        h = hashlib.sha256(repr((shape, self.driver.target, _compiler_version(self.driver.compiler))).encode())
+        h = hashlib.sha256(repr((shape, self.driver.target, type(self.driver.runner).__name__,
+                                 _compiler_version(self.driver.compiler))).encode())
         for x in arrays:
             h.update(np.ascontiguousarray(x, dtype=np.int64).tobytes())
         return h.hexdigest()[:32]
