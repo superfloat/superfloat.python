@@ -230,7 +230,7 @@ def _dtype_bits(dtype: str) -> int:
 
 
 def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
-                default_lanes: int | None = None) -> LaunchPlan:
+                default_lanes: int | None = None, grid: tuple | None = None) -> LaunchPlan:
     """Lay out memory and split launches for one call of ``kernel``.
 
     ``args`` maps each parameter name to its value: an ``SFArray`` (or
@@ -239,7 +239,9 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     for an int.
 
     ``constexpr`` (the kernel's constexpr values) is for size expressions such
-    as ``cdiv(M, BM)`` in a 2-D launch.  ``default_lanes`` is the lanes per
+    as ``cdiv(M, BM)`` in a 2-D launch.  ``grid`` is the grid the user launched
+    with: a 2-D launch rule may size an axis as ``__grid0`` / ``__grid1`` (the
+    compiler could not bound ``program_id`` from a mask, so the launch decides).  ``default_lanes`` is the lanes per
     program when the file does not say (the block size for thread kernels);
     otherwise ``threads_per_block``.
     """
@@ -335,6 +337,8 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
         # slots get the first axis-0 program index and the axis-1 index; a separate block_offset slot,
         # if any, gets the chip block index, as in 1-D
         env = {**{n: v for n, v in args.items() if isinstance(v, (int, np.integer))}, **(constexpr or {})}
+        g = tuple(int(x) for x in (grid or ())) + (1, 1)
+        env.update({"__grid0": g[0], "__grid1": g[1]})
         ax0, ax1 = launch["axes"]
         grid = (_size(ax0["size"], env, k["kernel"]), _size(ax1["size"], env, k["kernel"]))
         a0, a1 = base + ax0["param_slot"], base + ax1["param_slot"]
@@ -645,7 +649,7 @@ class AtreidesDriver:
             else:
                 args[p.name] = scalars[p.name]
         lanes = int(np.prod(block)) if ir.style == "thread" else None
-        plan = plan_launch(kernel, args, ir.constexpr, lanes)
+        plan = plan_launch(kernel, args, ir.constexpr, lanes, tuple(grid))
         programs = check_grid(plan, grid)
         self.last_plan = plan
         memory = self.runner(plan)
