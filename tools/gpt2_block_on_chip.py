@@ -69,7 +69,7 @@ def run(tokens: int = 8, dim: int = 768, heads: int = 12, seed: int = 0) -> dict
             want = model(x)
             HardwareAtreides.attach_library({"matmul_wide": counted})
             torch._dynamo.reset()
-            with sf.config(default_device="atreides-hw", preflight="ignore"):
+            with sf.config(default_device="atreides-hw", preflight="ignore", hw_fallback="ignore"):   # bias adds: host by design
                 t = time.time()
                 got = torch.compile(model, backend="superfloat")(x)
                 seconds = time.time() - t
