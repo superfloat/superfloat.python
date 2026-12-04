@@ -177,3 +177,52 @@ def test_codes_outside_the_format_are_refused(mm):
     with pytest.raises(ValueError, match="outside sf8"):
         mm(np.full((1, 8), 200), np.ones((8, 8), int), 0, 8)            # 200 << 8 would set the sign bit
     assert mm(np.full((1, 8), 127), np.ones((8, 8), int), 0, 8).shape == (1, 8)
+
+
+# --- packed weights and the gemv fallback (3 Dec 2026) ------------------------------------------
+
+@pytest.mark.parametrize("bits", [4, 6, 8, 10, 12, 14])
+def test_packed_layout_equals_kernels_v4(mm, bits):
+    rng = np.random.default_rng(bits)
+    lim = 2 ** (bits - 1) - 1
+    W = C.encode(rng.integers(-lim, lim + 1, (40, 8)), bits)
+    assert C.weight_words(W, bits, packed=True).tolist() == mm.K.weight_words(W.tolist(), bits, True)
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8, 10, 12, 14])
+@pytest.mark.parametrize("M", [1, 8])
+def test_packed_weights_give_the_same_bits_in_fewer_cycles(mm, bits, M):
+    rng = np.random.default_rng(100 * bits + M)
+    lim = 2 ** (bits - 1) - 1
+    a, w, s = rng.integers(-lim, lim + 1, (M, 256)), rng.integers(-lim, lim + 1, (256, 32)), rng.integers(-8, 3, (M, 32))
+    _check(mm, a, w, s, bits)
+    packed = mm.report
+    assert packed.packed
+    plain = C.ChipMatmul(sim=mm.chip, packed=False)
+    _check(plain, a, w, s, bits)
+    assert not plain.report.packed and packed.cycles < plain.report.cycles
+
+
+def test_sf16_and_odd_widths_stay_unpacked(mm):
+    import sf
+    rng = np.random.default_rng(3)
+    for bits in (16, 9, 11):
+        lim = 2 ** (bits - 1) - 1
+        _check(mm, rng.integers(-lim, lim + 1, (1, 64)), rng.integers(-lim, lim + 1, (64, 8)), 0, bits)
+        assert not mm.report.packed
+    with pytest.raises(sf.SFUnsupportedError, match="even width"):
+        C.ChipMatmul(sim=mm.chip, packed=True)(np.zeros((1, 8), int), np.zeros((8, 8), int), 0, 9)
+
+
+@pytest.mark.parametrize("K", [4864, 6912])
+def test_a_deep_matmul_falls_back_to_gemv_with_the_same_bits(mm, K):
+    rng = np.random.default_rng(K)
+    a, w = rng.integers(-3000, 3000, (3, K)), rng.integers(-3000, 3000, (K, 8))
+    _check(mm, a, w, rng.integers(-2, 3, (3, 8)), 16)
+    assert mm.report.kernel == "gemv" and mm.report.fallback
+
+
+def test_too_deep_for_gemv_is_refused(mm):
+    import sf
+    with pytest.raises(sf.SFUnsupportedError, match="does not fit in the 64K-word window"):
+        mm(np.zeros((2, 7264), int), np.zeros((7264, 8), int), 0, 16)
