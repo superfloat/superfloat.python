@@ -53,16 +53,15 @@ class SfccMatmul:
         self.report = Report(kernel="sfcc mm_wide_tile")
 
     def _pieces(self, M: int, K: int, N: int):
-        """Row and column block sizes whose a, w, shift and out fit WINDOW words."""
-        cols = -(-N // BN) * BN
+        """Row and column block sizes (whole tiles) whose a, w, shift and out fit WINDOW words: all the rows
+        when they fit, then as many columns as the rest of the window holds."""
         rows = -(-M // BM) * BM
-        while rows * K + K * cols + 2 * rows * cols > WINDOW and cols > BN:
-            cols = max(BN, (cols // 2) // BN * BN)
-        while rows * K + K * cols + 2 * rows * cols > WINDOW and rows > BM:
+        while rows > BM and rows * K + K * BN + 2 * rows * BN > WINDOW:
             rows = max(BM, (rows // 2) // BM * BM)
-        if rows * K + K * cols + 2 * rows * cols > WINDOW:
+        cols = (WINDOW - rows * K) // (K + 2 * rows) // BN * BN
+        if cols < BN:
             raise SFUnsupportedError(f"a {K}-deep matmul tile does not fit the chip's data memory")
-        return rows, cols
+        return rows, min(cols, -(-N // BN) * BN)
 
     def __call__(self, a, w, shift, bits: int = 16) -> np.ndarray:
         from ._runtime import HardwareAtreides
@@ -75,8 +74,17 @@ class SfccMatmul:
         rows, cols = self._pieces(M, K, N)
         out = np.zeros((M, N), np.int64)
         self.report = Report(kernel="sfcc mm_wide_tile")
-        old = HardwareAtreides._driver
+        import dataclasses
+
+        from .._device import get_device
+        dev = get_device("atreides-hw")
+        old, old_limits, own = HardwareAtreides._driver, dev.limits, "limits" in vars(dev)
         HardwareAtreides.attach(self.driver)
+        # sf's front end caps a block value at max_tile elements; an 8 x K activation tile of a deep layer
+        # (GPT-2's 3072) is over it, and splitting K would change the bits (one MX accumulator per output).
+        # The compiler streams K through the MX engine 8 at a time, so these launches lift the cap
+        # (experiment: a decision for sf's owners)
+        dev.limits = dataclasses.replace(old_limits, max_tile=max(old_limits.max_tile, BM * K, K * BN))
         try:
             for r0 in range(0, M, rows):
                 for c0 in range(0, N, cols):
@@ -95,6 +103,10 @@ class SfccMatmul:
                     self.report.simulated += len(self.driver.runner.launches)
         finally:
             HardwareAtreides._driver = old
+            if own:
+                dev.limits = old_limits
+            else:
+                del dev.limits                            # back to the class's Limits()
         return out
 
 
