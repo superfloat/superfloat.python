@@ -3,6 +3,20 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## Fast mode for chip-model runs (3 Dec 2026)
+
+* Measured 2 Dec on superfloat.sim: a launch's cycles, bus reads and writes depend on its shape (program and block
+  count) and not on its data (5 data sets: random, zeros, all +-max, sparse, random again; 4 launch shapes).  The
+  programs have no data-dependent branch and the bus timing does not look at values.
+* `ChipMatmul(mode="fast")`: outputs come from sf's MX model, cycles from superfloat.sim once per launch shape.  Every
+  simulated launch (the first of each shape, plus `check_rate`, default 1%, of the rest at random) is compared with
+  the MX model bit for bit; a difference raises `SFDeviceError`, so the shortcut cannot hide a chip-path bug.  The
+  cycle cache belongs to the `ChipMatmul` (its simulator's host timing is part of the cycles).
+  `report.simulated` counts the launches that really ran.  `mode="sim"` (default) is unchanged.
+* Measured with the prototype (2 Dec, a 2-core VM): GPT-2, 256 tokens, 90,266,901,106 cycles, the same as the full
+  simulation on the laptop, in 64 s with 30 of 100,992 launches simulated (the full run took 8,682 s before
+  partial redo).
+
 ## The chip library: packed weights and the gemv fallback (3 Dec 2026)
 
 * `ChipMatmul(packed="auto")` (default) sends even widths below sf16 packed: n-bit codes, n/2 words per 8 weights of
