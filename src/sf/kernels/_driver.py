@@ -362,9 +362,10 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     if scratch is not None:
         # a region of words_per_program for every program one launch runs at once (launches run one after
         # another, so regions are reused); the kernel finds its own from its block index
-        need = scratch[1] * per_launch
+        progs = max(-(-L.threads // tpp) for L in launches)
+        need = scratch[1] * progs
         if nxt + need > below:
-            raise SFLaunchError(f"{k['kernel']}: {scratch[1]} words of scratch for each of {per_launch} programs "
+            raise SFLaunchError(f"{k['kernel']}: {scratch[1]} words of scratch for each of {progs} programs "
                                 f"do not fit below {below:#06x} after the buffers (free from {nxt:#06x})")
         memory[scratch[0]] = nxt
         nxt += need
