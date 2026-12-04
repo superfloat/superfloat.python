@@ -276,6 +276,9 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
             continue
         if s["offset"] in axis_slots:                   # written per launch by the 2-D launch rule
             continue
+        if kind == "dump":                              # a word the kernel writes masked-off stores to; never read
+            memory[addr] = 0
+            continue
         v = args[name]
         if kind == "ptr":
             if isinstance(v, SFCodes):
