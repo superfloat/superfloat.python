@@ -65,6 +65,7 @@ class SfccMatmul:
             raise SFUnsupportedError(f"superfloat.sim models v4.9.2 only; asked for {version}")
         if runner is None:                              # ``runner``: any AtreidesDriver runner (e.g. the RTL's)
             runner = SuperfloatSimRunner(sim) if sim is not None else SuperfloatSimRunner()
+        self._runner_kind = type(runner).__name__       # part of the cache key: RTL and model results apart
         self.driver = AtreidesDriver(runner=runner,
                                      target=f"atreides-{version}", compiler=compiler)
         self.report = Report(kernel="sfcc mm_wide_tile")
@@ -148,7 +149,7 @@ class SfccMatmul:
 
     def _key(self, shape, *arrays) -> str:
         import hashlib
-        h = hashlib.sha256(repr((shape, self.driver.target, type(self.driver.runner).__name__,
+        h = hashlib.sha256(repr((shape, self.driver.target, self._runner_kind,
                                  _compiler_version(self.driver.compiler))).encode())
         for x in arrays:
             h.update(np.ascontiguousarray(x, dtype=np.int64).tobytes())
