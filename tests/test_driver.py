@@ -208,6 +208,72 @@ def test_2d_launch_needs_real_slots():
         D.read_kernel(k)
 
 
+# --- kernel file additions for compiled kernels (sfcc experiment): dump, scratch and spill slots, __grid ---
+
+def _with_slot(slot, n=600):
+    k = _v03(16, 16)
+    k["params"]["slots"].append(slot)
+    del k["memory"]["reserved_words"]
+    return k, _axpy_args(n)
+
+
+def test_dump_slot_is_zeroed_and_takes_no_argument():
+    k, args = _with_slot({"offset": 5, "name": "__dump", "kind": "dump"}, n=20)
+    p = D.plan_launch(k, args)
+    assert p.memory[5] == 0 and min(b.base for b in p.buffers.values()) == 6
+
+
+def test_scratch_slot_gets_a_region_per_program_of_the_biggest_launch():
+    k, args = _with_slot({"offset": 5, "name": "__scratch", "kind": "scratch", "words_per_program": 4})
+    p = D.plan_launch(k, args)
+    end = max(b.base + b.length for b in p.buffers.values())
+    progs = max(L.threads for L in p.launches) // 16              # 240 threads, 16 per program: 15
+    assert progs == 15 and p.memory[5] == end                     # right after the buffers, 60 words
+    k["params"]["slots"][-1]["words_per_program"] = 5000
+    with pytest.raises(sf.SFLaunchError, match="scratch for each of 15 programs"):
+        D.plan_launch(k, args)
+
+
+def test_spill_slots_are_allocated_after_the_buffers_one_after_another():
+    k, args = _with_slot({"offset": 5, "name": "__spill0", "kind": "spill", "words": 256})
+    k["params"]["slots"].append({"offset": 6, "name": "__spill1", "kind": "spill", "words": 10})
+    p = D.plan_launch(k, args)
+    end = max(b.base + b.length for b in p.buffers.values())
+    assert (p.memory[5], p.memory[6]) == (end, end + 256)
+    k["params"]["slots"][-1]["words"] = 70000
+    with pytest.raises(sf.SFLaunchError, match="off-chip spill do not fit"):
+        D.plan_launch(k, args)
+
+
+def test_2d_axis_may_be_sized_by_the_launched_grid():
+    k = _gemm_2d()
+    k["launch"]["axes"][0]["size"] = "__grid0"                    # the compiler could not bound program_id
+    args = {"a_ptr": sf.zeros(8, "sf16"), "c_ptr": sf.zeros(8, "sf16")}
+    p = D.plan_launch(k, args, {"N": 8, "BN": 8}, grid=(5, 1))
+    assert p.grid == (5, 1)
+
+
+def test_one_launch_at_a_time(monkeypatch):
+    """The chip and its runner are one device: launches from several threads run one after another."""
+    import threading
+    import time
+    drv = D.AtreidesDriver(runner=lambda plan: {})
+    active, peak = [0], [0]
+
+    def slow(*a):
+        active[0] += 1
+        peak[0] = max(peak[0], active[0])
+        time.sleep(0.02)
+        active[0] -= 1
+    monkeypatch.setattr(drv, "_launch", slow)
+    ts = [threading.Thread(target=drv.launch, args=(None, (1,), None, {}, {})) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert peak[0] == 1
+
+
 def test_launches_split_at_31_blocks():
     p = D.plan_launch(SAMPLE_02, _axpy_args(600))                   # 8 lanes per program: 31 blocks
     assert [(L.threads, L.block_offset) for L in p.launches] == [(248, 0), (248, 31), (104, 62)]

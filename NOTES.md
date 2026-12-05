@@ -36,6 +36,13 @@ them. Each one is a single place to change if the team decides differently.
 * A launch also ends on a chip block boundary: it holds a multiple of lcm(threads_per_program,
   threads_per_block) threads, so the block_offset written before it is always a whole block.  The
   launch rule is read once (`_launch_rule`), when the file is read and again with the call's lanes.
+* Kernel file additions for compiled kernels (2026-12-05, from the sfcc compiler experiment,
+  github.com/superfloat/superfloat.sfcc; to agree with Kartik before format 0.3 is final).  A parameter
+  slot may be `kind: "dump"` (a word masked-off stores write to, never read; the driver writes 0),
+  `"scratch"` (`words_per_program`: off-chip memory for every program of the biggest launch, after the
+  buffers) or `"spill"` (`words`: off-chip spill area after the buffers).  A 2-D launch axis may be
+  sized `__grid0` / `__grid1`, the grid the user launched, when the compiler cannot bound program_id.
+  The driver runs one launch at a time (launches from several threads raced on the runner).
 * Run files (`to_run_file`, format "atreides-run" 0.1-draft): one JSON file with the program, the data
   memory before the first launch, each launch (threads, first block, the words to write first) and the
   expected output words from atreides-sim.  It is for a chip or RTL testbench we do not drive: whoever
