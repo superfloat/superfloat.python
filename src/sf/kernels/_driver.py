@@ -230,7 +230,7 @@ def _dtype_bits(dtype: str) -> int:
 
 
 def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
-                default_lanes: int | None = None) -> LaunchPlan:
+                default_lanes: int | None = None, grid: tuple | None = None) -> LaunchPlan:
     """Lay out memory and split launches for one call of ``kernel``.
 
     ``args`` maps each parameter name to its value: an ``SFArray`` (or
@@ -239,7 +239,9 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     for an int.
 
     ``constexpr`` (the kernel's constexpr values) is for size expressions such
-    as ``cdiv(M, BM)`` in a 2-D launch.  ``default_lanes`` is the lanes per
+    as ``cdiv(M, BM)`` in a 2-D launch.  ``grid`` is the grid the user launched
+    with: a 2-D launch rule may size an axis as ``__grid0`` / ``__grid1`` (the
+    compiler could not bound ``program_id`` from a mask, so the launch decides).  ``default_lanes`` is the lanes per
     program when the file does not say (the block size for thread kernels);
     otherwise ``threads_per_block``.
     """
@@ -262,6 +264,8 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
     memory: dict[int, int] = {}
     buffers: dict[str, Buffer] = {}
     offset_slot = None
+    scratch = None
+    spills: list = []
     def refuse(msg):
         raise SFLaunchError(f"{k['kernel']}: {msg}")
     rule = _launch_rule(k, default_lanes, refuse)
@@ -273,6 +277,15 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
             offset_slot = addr
             continue
         if s["offset"] in axis_slots:                   # written per launch by the 2-D launch rule
+            continue
+        if kind == "dump":                              # a word the kernel writes masked-off stores to; never read
+            memory[addr] = 0
+            continue
+        if kind == "scratch":                           # off-chip scratch: allocated after the buffers, below
+            scratch = (addr, int(s.get("words_per_program", 0)))
+            continue
+        if kind == "spill":                             # an off-chip spill slot: allocated after the buffers
+            spills.append((addr, int(s.get("words", 256))))
             continue
         v = args[name]
         if kind == "ptr":
@@ -335,6 +348,8 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
         # slots get the first axis-0 program index and the axis-1 index; a separate block_offset slot,
         # if any, gets the chip block index, as in 1-D
         env = {**{n: v for n, v in args.items() if isinstance(v, (int, np.integer))}, **(constexpr or {})}
+        g = tuple(int(x) for x in (grid or ())) + (1, 1)
+        env.update({"__grid0": g[0], "__grid1": g[1]})
         ax0, ax1 = launch["axes"]
         grid = (_size(ax0["size"], env, k["kernel"]), _size(ax1["size"], env, k["kernel"]))
         a0, a1 = base + ax0["param_slot"], base + ax1["param_slot"]
@@ -348,6 +363,24 @@ def plan_launch(kernel: dict, args: dict, constexpr: dict | None = None,
                 writes[a0] = _int_word(x0, "axis 0 index")
                 writes[a1] = _int_word(y, "axis 1 index")
                 launches.append(Launch(count * tpp, first_block, writes))
+    if scratch is not None:
+        # a region of words_per_program for every program one launch runs at once (launches run one after
+        # another, so regions are reused); the kernel finds its own from its block index
+        progs = max(-(-L.threads // tpp) for L in launches)
+        need = scratch[1] * progs
+        if nxt + need > below:
+            raise SFLaunchError(f"{k['kernel']}: {scratch[1]} words of scratch for each of {progs} programs "
+                                f"do not fit below {below:#06x} after the buffers (free from {nxt:#06x})")
+        memory[scratch[0]] = nxt
+        nxt += need
+    for addr, words in spills:
+        # registers the compiler could not keep on the chip: one word per chip thread of a launch, reused by
+        # every launch (they run one after another)
+        if nxt + words > below:
+            raise SFLaunchError(f"{k['kernel']}: {words} words of off-chip spill do not fit below {below:#06x} "
+                                f"after the buffers (free from {nxt:#06x})")
+        memory[addr] = nxt
+        nxt += words
     return LaunchPlan(k["kernel"], list(k["program"]["words"]), memory, buffers, launches,
                       k.get("target", {}).get("isa"), grid, lanes)
 
@@ -624,6 +657,8 @@ class AtreidesDriver:
     """
 
     def __init__(self, runner, target: str = DEFAULT_TARGET, options=(), compiler=None) -> None:
+        import threading
+        self._lock = threading.Lock()         # one launch at a time: the chip (and its runner) is one device
         self.runner = runner
         self.target = target
         self.options = tuple(options)
@@ -631,6 +666,10 @@ class AtreidesDriver:
         self.last_plan: LaunchPlan | None = None
 
     def launch(self, ir, grid, block, buffers, scalars):
+        with self._lock:
+            return self._launch(ir, grid, block, buffers, scalars)
+
+    def _launch(self, ir, grid, block, buffers, scalars):
         from ._interp import Counters
         kernel = compile_kernel(ir, self.target, self.options, self.compiler)
         args = {}
@@ -645,7 +684,7 @@ class AtreidesDriver:
             else:
                 args[p.name] = scalars[p.name]
         lanes = int(np.prod(block)) if ir.style == "thread" else None
-        plan = plan_launch(kernel, args, ir.constexpr, lanes)
+        plan = plan_launch(kernel, args, ir.constexpr, lanes, tuple(grid))
         programs = check_grid(plan, grid)
         self.last_plan = plan
         memory = self.runner(plan)
