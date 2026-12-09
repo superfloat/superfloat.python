@@ -79,6 +79,31 @@ them. Each one is a single place to change if the team decides differently.
 * tests/test_check_compiler.py checks each failure lands at its stage (compiler error, wrong target, one wrong
   code, missing compiler) with the stand-in compiler; skipped unless superfloat.sim is importable.
 
+## Race check before launch (not released yet)
+
+* Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
+  working folder): two units writing the same address in one launch is undefined behaviour; there is
+  no on-chip check and none is planned; Stage 3 forbids it in the driver, proves every plan race-free
+  before launch, and tests the error case.  No formal tools exist on the RTL, so the proof is at the
+  plan level.
+* `src/sf/kernels/_races.py`: a `LaunchPlan` lists each unit's read and write ranges for one launch;
+  `check(plan, target)` raises `SFRaceError` (a `SFDeviceError`) for a write / write overlap between
+  units, a read / write overlap between units, a range outside 0x0000..0xFFFF, a range in a reserved
+  window (v4.9.2: 0xFFC0..0xFFFF, the scratchpad), or a scratchpad range past 64 words (Ra[5:0]
+  aliases).  A unit may reuse its own words.  The check sweeps sorted intervals, so it compares every
+  overlapping pair: for that plan it is a proof, not a sample.  A test checks it against a word-by-word
+  walk on 3,000 random plans.
+* Units: a block on the v4.9.2 prototype (any two blocks may sit on different tiles at once, and tiles
+  cannot sync), an MXU on v4.10 / the production die (one thread = one MXU, answer 4).
+* Our choice, to confirm with Alosh: a read of a word another unit writes in the same launch is
+  refused too (no sync between units, so the reader's value would depend on the schedule).
+* `ChipMatmul` builds each launch's plan from its window (`window_plan`) and checks it before running
+  (`race_check=True` by default; `mm.last_proof` holds the summary).  The existing layout passes on
+  every shape in tests/test_chipmm.py.
+* The error on superfloat.sim (tests/test_races.py, run with the check bypassed): two gemm blocks
+  pointed at one output region.  Block 1 overwrites all 64 of block 0's outputs and the launch ends
+  normally, no flag: the loss is silent.
+
 ## SF IR JSON and the Atreides driver (spec 1.10.1 and 1.11.0, not released yet)
 
 * sf writes each traced kernel as SF IR JSON (`src/sf/kernels/_irjson.py`, format "sfir" version 1),
