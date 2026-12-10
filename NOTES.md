@@ -79,6 +79,26 @@ them. Each one is a single place to change if the team decides differently.
 * tests/test_check_compiler.py checks each failure lands at its stage (compiler error, wrong target, one wrong
   code, missing compiler) with the stand-in compiler; skipped unless superfloat.sim is importable.
 
+## Placement inside an MXU: the row / column rule (not released yet)
+
+* Why: Alosh, 10 Dec 2026.  A developer may give a workload any i x j block of an MXU's 128 x 128
+  array (any size, not only whole 32 x 32 macros; aligned blocks are the fastest and lowest power).
+  Two workloads running at the same time cannot share a row or a column (the "Sudoku" rule); clashing
+  workloads run one after the other (asynchronous scheduling).  The best set and order is picked by
+  the compiler ("automatic gear") or the developer ("manual gear"); his scheduling method is still
+  being designed.  This only checks a placement; it does not choose one.
+* `src/sf/kernels/_placement.py`: a `Placement` of blocks (name, MXU, turn, row, col, rows, cols,
+  optional cycles); `check(placement)` raises `SFPlacementError` for two blocks in the same MXU and
+  turn sharing any row or column, overlapping cells, blocks outside the array, empty blocks or a name
+  used twice.  Blocks in different turns or MXUs never clash.  The `Report` gives the share of the
+  array in use per MXU and turn, overall per MXU (weighted by cycles when every block gives them),
+  the blocks that are not 32-aligned, and a text map (`report.map(mxu, turn)`).
+* Our reading, to confirm with Alosh: inputs run along rows and totals down columns, which is why a
+  shared row or column clashes; whether one shared row or column is also a clash is open, so the
+  default is strict and `shared_line_ok=True` allows exactly one shared line.  Range 1 to 128 for i
+  and j is our reading of his message.
+* A test checks the rule against a row-by-row walk on 3,000 random placements.
+
 ## Race check before launch (not released yet)
 
 * Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
