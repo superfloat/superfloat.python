@@ -79,7 +79,7 @@ them. Each one is a single place to change if the team decides differently.
 * tests/test_check_compiler.py checks each failure lands at its stage (compiler error, wrong target, one wrong
   code, missing compiler) with the stand-in compiler; skipped unless superfloat.sim is importable.
 
-## Placement inside an MXU: the row / column rule (not released yet)
+## Placement inside a core (MXU): the row / column rule (not released yet)
 
 * Why: Alosh, 10 Dec 2026.  A developer may give a workload any i x j block of an MXU's 128 x 128
   array (any size, not only whole 32 x 32 macros; aligned blocks are the fastest and lowest power).
@@ -98,6 +98,24 @@ them. Each one is a single place to change if the team decides differently.
   default is strict and `shared_line_ok=True` allows exactly one shared line.  Range 1 to 128 for i
   and j is our reading of his message.
 * A test checks the rule against a row-by-row walk on 3,000 random placements.
+
+### Update, later on 10 Dec: every number comes from a chip spec
+
+* Why: Alosh, 10 Dec 2026.  There will be chip classes: edge (about 10 W), desktop or industrial
+  (about 125 W) and data centre (above 685 W), with different core counts and core sizes.  So
+  hard-coding 128 cores, a 128 x 128 core or a 32 x 32 macro is not viable.  The developer is given
+  a spec (core count, core size) and the compiler allocates inside it; the scheduling rule is the
+  same on every chip.
+* `ChipSpec(name, cores, rows, cols, preferred_block=None)`.  `Placement(spec)` places blocks with
+  `core=` (was `mxu=`); every bound, the core range and the busy figures come from the spec.  The
+  report adds `chip_busy` (share of all the chip's cells in use per turn).  `ATREIDES_2NM` (128
+  cores of 128 x 128) is kept as the one real example, not as a default.
+* No block size is assumed any more.  `preferred_block` is optional and off by default; if a chip
+  names one, blocks that miss it are listed, never refused.
+* Open, for Alosh: can one chip mix core sizes (the spec assumes one size per chip), can a core be
+  a rectangle (the check already allows it), and will a chip publish a preferred block size?
+* Tests: 18, including a small and a rectangular made-up chip, and the row-by-row comparison on
+  3,000 random chips and placements.
 
 ## Race check before launch (not released yet)
 
