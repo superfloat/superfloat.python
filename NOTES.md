@@ -117,6 +117,25 @@ them. Each one is a single place to change if the team decides differently.
 * Tests: 18, including a small and a rectangular made-up chip, and the row-by-row comparison on
   3,000 random chips and placements.
 
+### Update, 11 Dec: a target description, and column splits are allowed
+
+* Why: Alosh, 11 Dec 2026.  Today's core is one engine (the whole array is one rectangle) that can
+  hold several jobs at once in two free ways: column splitting (jobs that read the same input sit side
+  by side and share the rows) and block-diagonal packing (different inputs, own rows and columns).
+  Being tested: any i x j rectangle on a grid g (8, 16 or 32) as its own engine, up to R (4 to 32) at
+  once.  "Make the planner place g x g rectangles with g, R and the line limits read from the target
+  description; when the hardware choice lands, change the target, not the planner."
+* `src/sf/kernels/_target.py`: `Target(name, cores, rows, cols, grid, max_rects, column_split,
+  block_diagonal, rects_share_rows, rects_share_cols, acc_words, clear_full, clear_fit)`.
+  `V410_2NM` (128 cores of 128 x 128, one engine, 131,072 accumulator words = 1,024 tokens per full
+  tile) and `being_tested(g, R)`.  Replaces yesterday's `ChipSpec`.
+* The check now follows the target.  One engine: same-input blocks (`input=`) may share rows; columns
+  are never shared; different inputs need their own rows and columns.  This fixes yesterday's version,
+  which refused column splits.  `shared_line_ok` is gone (Alosh's answer settles it).  Independent
+  rectangles: on the g grid, at most R per core and turn, rows / columns shared only if the line limits
+  allow (default no: our reading of "line limits", to confirm).
+* Tests: 20, including 3,000 random targets and layouts checked line by line.
+
 ## Race check before launch (not released yet)
 
 * Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
