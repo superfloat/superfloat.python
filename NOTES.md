@@ -185,6 +185,21 @@ them. Each one is a single place to change if the team decides differently.
   pointed at one output region.  Block 1 overwrites all 64 of block 0's outputs and the launch ends
   normally, no flag: the loss is silent.
 
+
+### Update, 11 Dec: the address width and memory regions are settings
+
+* Why: Alosh, 11 Dec 2026, answer 5.  The production address map is still being settled (base
+  registers per core from the launch table, DMA into a local window, or wider address registers; it
+  changes the instruction set, so it needs his sign-off).  Until then: make the address width and the
+  region list (HBM, on-die SRAM, per-core scratchpad and accumulators) parameters, and keep the 16-bit
+  model for testing against superfloat.sim's v4.10 target.  He also confirmed rule 2 (a core may not
+  read words another core writes in the same launch).
+* `MemoryMap(name, address_bits, regions, scratch_words)` and `Region(name, start, words, per_unit,
+  reserved, why)`.  A range must sit inside one region; reserved regions are refused; `per_unit`
+  regions are private to each core, so they never race.  No regions: the whole space is one shared
+  region.  `MAPS` holds the 16-bit v4.9.2 and v4.10 models (`PROFILES` is kept as an older name);
+  `check(plan, target)` takes one of their names or any `MemoryMap`.
+* Tests: 15 (was 11), including a made-up 32-bit map and random plans on a made-up 16-bit map.
 ## SF IR JSON and the Atreides driver (spec 1.10.1 and 1.11.0, not released yet)
 
 * sf writes each traced kernel as SF IR JSON (`src/sf/kernels/_irjson.py`, format "sfir" version 1),

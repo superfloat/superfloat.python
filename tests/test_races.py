@@ -58,10 +58,59 @@ def test_address_space_and_reserved_window():
     R.check(R.LaunchPlan().scratch("mxu0", 0, 64).scratch("mxu1", 0, 64))     # private to each unit
 
 
+# A made-up production-style map (the real one is still being settled, Alosh 11 Dec, answer 5):
+# shared HBM and SRAM, per-core scratchpad and accumulators, and an unmapped gap.
+PROD = R.MemoryMap("made-up 32-bit map", 32, (
+    R.Region("HBM", 0x0000_0000, 0x4000_0000),
+    R.Region("SRAM", 0x4000_0000, 0x0100_0000),
+    R.Region("scratchpad", 0x5000_0000, 0x1000, per_unit=True),
+    R.Region("accumulators", 0x5100_0000, 0x2_0000, per_unit=True),
+    R.Region("boot ROM", 0x6000_0000, 0x1000, reserved=True)))
+
+
+def test_the_address_width_and_regions_are_settings():
+    plan = R.LaunchPlan()
+    for u in range(4):
+        plan.read(f"core{u}", 0x0000_1000, 4096, "weights in HBM").write(f"core{u}", 0x4000_0000 + 64 * u, 64, "y")
+        plan.write(f"core{u}", 0x5100_0000, 0x2_0000, "own accumulators").write(f"core{u}", 0x5000_0000, 64, "own scratch")
+    proof = R.check(plan, PROD)
+    assert proof.units == 4 and proof.words_written == 256        # private regions are not raced
+
+
+def test_a_shared_region_still_races_on_a_wide_map():
+    plan = R.LaunchPlan().write("core0", 0x4000_0010, 8).write("core1", 0x4000_0014, 8)
+    with pytest.raises(R.SFRaceError, match="write / write race on 0x40000014..0x40000017"):
+        R.check(plan, PROD)
+
+
+def test_a_range_must_stay_inside_one_region():
+    with pytest.raises(R.SFRaceError, match="not inside one region of the made-up 32-bit map .*HBM and SRAM"):
+        R.check(R.LaunchPlan().read("core0", 0x3FFF_FFF0, 32), PROD)
+    with pytest.raises(R.SFRaceError, match="touches no region"):
+        R.check(R.LaunchPlan().read("core0", 0x4800_0000, 8), PROD)
+    with pytest.raises(R.SFRaceError, match=r"boot ROM \(reserved\)"):
+        R.check(R.LaunchPlan().read("core0", 0x6000_0000, 8), PROD)
+    with pytest.raises(R.SFRaceError, match="outside the 32-bit address space"):
+        R.check(R.LaunchPlan().read("core0", 0xFFFF_FFF8, 16), PROD)
+
+
+def test_a_memory_map_needs_sensible_regions():
+    with pytest.raises(ValueError, match="overlap"):
+        R.MemoryMap("bad", 16, (R.Region("a", 0, 100), R.Region("b", 50, 100)))
+    with pytest.raises(ValueError, match="outside the 8-bit space"):
+        R.MemoryMap("bad", 8, (R.Region("a", 200, 100),))
+    with pytest.raises(ValueError, match="unknown target"):
+        R.check(R.LaunchPlan(), "v9")
+
+
 def test_every_problem_is_listed():
     plan = R.LaunchPlan().write("a", 0, 4).write("b", 2, 4).write("c", 3, 4)
     with pytest.raises(R.SFRaceError, match=r"\(3 problems\)"):
         R.check(plan)
+
+
+SMALL = R.MemoryMap("made-up 16-bit map", 16, (R.Region("shared", 0, 120), R.Region("own", 120, 60, per_unit=True),
+                                                  R.Region("rom", 0xFF80, 0x40, reserved=True)))
 
 
 def test_the_check_agrees_with_a_word_by_word_check_on_random_plans():
@@ -76,7 +125,7 @@ def test_the_check_agrees_with_a_word_by_word_check_on_random_plans():
             start = int(rng.integers(-2, 90)) if kind == "scratch" else int(rng.integers(0xFF80, 0x10000)) \
                 if rng.random() < 0.05 else int(rng.integers(0, 300))
             getattr(plan, kind)(f"u{int(rng.integers(0, 4))}", start, int(rng.integers(1, 40)))
-        target = "v4.9.2" if rng.random() < 0.5 else "v4.10"
+        target = ["v4.9.2", "v4.10", SMALL][int(rng.integers(0, 3))]
         try:
             R.check(plan, target)
             ok = True

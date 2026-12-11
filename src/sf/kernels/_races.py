@@ -16,12 +16,20 @@ word.  A plan passes only when
   1. no word is written by two different units                     (write / write race),
   2. no word one unit writes is read by another unit                (read / write race: the reader may
                                                                      see the old or the new value),
-  3. every range lies inside the address space (16-bit: 0 .. 0xFFFF; nothing wraps), and
-  4. no range touches a reserved window (v4.9.2: 0xFFC0 .. 0xFFFF holds the scratchpad, so host data
-     there is never seen).
-A unit's private scratchpad is not host memory; its addresses use Ra[5:0] (64 words), so an
-address of 64 or more aliases a lower one.  ``scratch(...)`` ranges are checked for that and never
-against other units.
+  3. every range lies inside the address space (``address_bits`` wide; nothing wraps),
+  4. every range lies inside ONE region of the memory map (it may not run from one region into the
+     next), and no range touches a reserved region (v4.9.2: 0xFFC0 .. 0xFFFF holds the scratchpad, so
+     host data there is never seen).
+A region marked ``per_unit`` (a per-core scratchpad or accumulators in a production map) is private:
+every unit has its own copy at the same addresses, so ranges there never race with other units.
+The v4.x instruction scratchpad is addressed with Ra[5:0] (64 words), so an address of 64 or more
+aliases a lower one; ``scratch(...)`` ranges are checked for that and never against other units.
+
+Memory map (Alosh, 11 Dec 2026, answer 5): the production address map is still being settled (base
+registers per core from the launch table, DMA into a local window, or wider address registers), so
+the address width and the region list are settings (``MemoryMap``), not constants.  ``MAPS`` keeps
+the 16-bit models of v4.9.2 and v4.10 for testing against superfloat.sim; ``target=`` takes one of
+their names or any ``MemoryMap``.
 
     plan = LaunchPlan()
     plan.read("mxu0", 0x0100, 64, "x")
@@ -35,12 +43,69 @@ from dataclasses import dataclass, field
 
 from .._errors import SFDeviceError
 
-ADDRESS_WORDS = 1 << 16          # LDR / STR reach all 64K words (answer 13)
-SCRATCH_WORDS = 64               # Ra[5:0]
-PROFILES = {                     # reserved host windows per target
-    "v4.9.2": ((0xFFC0, 64, "the scratchpad window (host data there is never seen)"),),
-    "v4.10": (),
+ADDRESS_WORDS = 1 << 16          # v4.x: LDR / STR reach all 64K words (answer 13 of 9 Dec)
+SCRATCH_WORDS = 64               # v4.x: Ra[5:0]
+
+
+@dataclass(frozen=True)
+class Region:
+    """One named stretch of the address space."""
+    name: str
+    start: int
+    words: int
+    per_unit: bool = False     # every unit has its own copy here (no races between units)
+    reserved: bool = False     # host data may not be placed here
+    why: str = ""
+
+    @property
+    def end(self) -> int:
+        return self.start + self.words
+
+
+@dataclass(frozen=True)
+class MemoryMap:
+    """What the race check is told about the address space.  No regions: the whole space is one
+    shared region."""
+    name: str
+    address_bits: int = 16
+    regions: tuple = ()
+    scratch_words: int = SCRATCH_WORDS
+
+    def __post_init__(self):
+        if int(self.address_bits) < 1 or int(self.scratch_words) < 1:
+            raise ValueError(f"MemoryMap {self.name!r}: address_bits and scratch_words must be at least 1")
+        size = 1 << int(self.address_bits)
+        rs = sorted(self.regions, key=lambda g: g.start)
+        for g in rs:
+            if g.words < 1 or g.start < 0 or g.end > size:
+                raise ValueError(f"MemoryMap {self.name!r}: region {g.name!r} is empty or outside the "
+                                 f"{self.address_bits}-bit space")
+        for a, b in zip(rs, rs[1:]):
+            if b.start < a.end:
+                raise ValueError(f"MemoryMap {self.name!r}: regions {a.name!r} and {b.name!r} overlap")
+
+    @property
+    def size(self) -> int:
+        return 1 << int(self.address_bits)
+
+    def region_of(self, start: int, end: int):
+        """The region holding all of [start, end), or None."""
+        if not self.regions:
+            return Region("memory", 0, self.size)
+        for g in self.regions:
+            if g.start <= start and end <= g.end:
+                return g
+        return None
+
+
+MAPS = {                         # 16-bit models, for testing against superfloat.sim
+    "v4.9.2": MemoryMap("v4.9.2", 16, (
+        Region("host memory", 0x0000, 0xFFC0),
+        Region("scratchpad window", 0xFFC0, 64, reserved=True,
+               why="the scratchpad window (host data there is never seen)"))),
+    "v4.10": MemoryMap("v4.10", 16),
 }
+PROFILES = MAPS                  # older name
 
 
 class SFRaceError(SFDeviceError):
@@ -98,23 +163,48 @@ class LaunchPlan:
             self.accesses.append(a)
 
 
-def check(plan: LaunchPlan, target: str = "v4.10") -> Proof:
-    """Raise ``SFRaceError`` listing every problem in ``plan``; return a ``Proof`` when there is none."""
-    if target not in PROFILES:
-        raise ValueError(f"unknown target {target!r}: one of {sorted(PROFILES)}")
+def _map(target) -> MemoryMap:
+    if isinstance(target, MemoryMap):
+        return target
+    if target not in MAPS:
+        raise ValueError(f"unknown target {target!r}: one of {sorted(MAPS)}, or a MemoryMap")
+    return MAPS[target]
+
+
+def _range_problems(a: Access, mm: MemoryMap):
+    """Problems with one range on its own, and whether it is shared (raced against other units)."""
+    if a.kind == "scratch":
+        if a.start < 0 or a.end > mm.scratch_words:
+            return [f"{a}: the scratchpad has {mm.scratch_words} words (Ra[5:0]); "
+                    f"addresses from {mm.scratch_words} up alias lower ones"], False
+        return [], False
+    if a.start < 0 or a.end > mm.size:
+        return [f"{a}: outside the {mm.address_bits}-bit address space "
+                f"(0x0000..0x{mm.size - 1:04X}, nothing wraps)"], False
+    out = [f"{a}: touches 0x{g.start:04X}..0x{g.end - 1:04X}, {g.why or g.name + ' (reserved)'}"
+           for g in mm.regions if g.reserved and a.start < g.end and g.start < a.end]
+    if out:
+        return out, False
+    g = mm.region_of(a.start, a.end)
+    if g is None:
+        names = [g.name for g in mm.regions if a.start < g.end and g.start < a.end]
+        where = " and ".join(names) if names else "no region"
+        return [f"{a}: not inside one region of the {mm.name} map (it touches {where})"], False
+    return [], not g.per_unit
+
+
+def check(plan: LaunchPlan, target="v4.10") -> Proof:
+    """Raise ``SFRaceError`` listing every problem in ``plan``; return a ``Proof`` when there is none.
+
+    ``target`` is a name in ``MAPS`` ("v4.10", "v4.9.2") or a ``MemoryMap``."""
+    mm = _map(target)
     problems = []
-    host = [a for a in plan.accesses if a.kind != "scratch"]
+    host = []
     for a in plan.accesses:
-        if a.kind == "scratch":
-            if a.start < 0 or a.end > SCRATCH_WORDS:
-                problems.append(f"{a}: the scratchpad has {SCRATCH_WORDS} words (Ra[5:0]); "
-                                f"addresses from {SCRATCH_WORDS} up alias lower ones")
-            continue
-        if a.start < 0 or a.end > ADDRESS_WORDS:
-            problems.append(f"{a}: outside the 16-bit address space (0x0000..0xFFFF, nothing wraps)")
-        for base, words, why in PROFILES[target]:
-            if a.start < base + words and base < a.end:
-                problems.append(f"{a}: touches 0x{base:04X}..0x{base + words - 1:04X}, {why}")
+        out, shared = _range_problems(a, mm)
+        problems += out
+        if shared:
+            host.append(a)
     # sweep: sort by start, keep the ranges still open; every overlapping pair is seen exactly once
     pairs = 0
     order = sorted(host, key=lambda a: (a.start, a.end))
@@ -137,19 +227,27 @@ def check(plan: LaunchPlan, target: str = "v4.10") -> Proof:
                  sum(a.words for a in host if a.kind == "read"), pairs)
 
 
-def brute_force(plan: LaunchPlan, target: str = "v4.10") -> bool:
+def brute_force(plan: LaunchPlan, target="v4.10") -> bool:
     """The same rules word by word (slow, for tests): True when the plan is race-free."""
+    mm = _map(target)
     writer, readers = {}, {}
     for a in plan.accesses:
         if a.kind == "scratch":
-            if a.start < 0 or a.end > SCRATCH_WORDS:
+            if a.start < 0 or a.end > mm.scratch_words:
                 return False
             continue
-        if a.start < 0 or a.end > ADDRESS_WORDS:
+        if a.start < 0 or a.end > mm.size:
             return False
-        for base, words, _ in PROFILES[target]:
-            if a.start < base + words and base < a.end:
+        home = set()
+        for w in range(a.start, a.end):
+            hit = [g for g in mm.regions if g.start <= w < g.end] if mm.regions else [Region("memory", 0, mm.size)]
+            if not hit or hit[0].reserved:
                 return False
+            home.add(hit[0])
+        if len(home) != 1:
+            return False
+        if next(iter(home)).per_unit:
+            continue
         for w in range(a.start, a.end):
             if a.kind == "write":
                 if writer.get(w, a.unit) != a.unit or readers.get(w, {a.unit}) - {a.unit}:
