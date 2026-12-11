@@ -136,6 +136,30 @@ them. Each one is a single place to change if the team decides differently.
   allow (default no: our reading of "line limits", to confirm).
 * Tests: 20, including 3,000 random targets and layouts checked line by line.
 
+## Planner v0: placing jobs on a target (not released yet)
+
+* Why: Alosh, 11 Dec 2026.  The scheduler's rules are clear whatever the hardware: (1) big dense layers
+  get full tiles and as many tokens per tile as the accumulators allow; (2) problems sharing an input
+  go side by side as column splits; (3) small independent problems go on separate rows and columns,
+  sized to the grid; (4) each rectangle refills and drains on its own static schedule, so finished
+  pieces reload while others stream; (5) across cores, spread the work, with launch boundaries between
+  dependent steps for now.
+* `src/sf/kernels/_planner.py`: `Job(name, k, n, m, input=None, after=())` and `plan(jobs, target)`.
+  Jobs with the same input are grouped (they must agree on k and m).  A group that uses every row or
+  column of a core is cut into full-width stripes; each stripe keeps its k loop on one core, with
+  tokens per tile capped by the accumulators (1,024 on V410_2NM).  Smaller groups are packed
+  block-diagonally on a one-engine target, or get their own grid-sized rectangle on an
+  independent-rectangle target, where a rectangle that finishes takes the next job (earliest finish
+  first).  Whole-core work is spread longest first.  Dependent jobs go in later launches.
+* Every plan goes through the placement check before it is returned.  `Plan` gives the steps
+  (launch, core, phase, rectangle, tiles, tokens per tile, start, end), cycles per launch, chip use and
+  a readable summary.
+* Cycles are the model in `_target.py` (M + clear - 1 per tile), not measurements; the first weight
+  load is not counted.  Not modelled yet: accumulator sharing between rectangles, rectangles sharing
+  lines, and splitting k across cores (needs a reduction step, so a launch boundary).
+* Tests: 14, one or more per rule, plus 400 random plans on random targets that must pass the check,
+  cover every job's work exactly, respect dependencies and never overlap in time.
+
 ## Race check before launch (not released yet)
 
 * Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
