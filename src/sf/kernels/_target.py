@@ -43,6 +43,8 @@ class Target:
     acc_words: int | None = None    # 32-bit accumulator words per core (None: no limit known)
     clear_full: int = 152           # cycles for the last token's wave to leave the full array
     clear_fit: tuple = (34 / 32, 0.15625, -4.0)   # clear(r, c) ~ a*c + b*r + k for smaller rectangles
+    launch_overhead: int | None = None  # cycles from START to the first instruction plus reading the
+    #                                     status at DONE (not measured yet: None, left out of launch times)
 
     def __post_init__(self):
         for what in ("cores", "rows", "cols", "grid", "max_rects", "clear_full"):
@@ -53,6 +55,8 @@ class Target:
                              f"number of {self.grid} x {self.grid} grid cells")
         if self.acc_words is not None and int(self.acc_words) < 1:
             raise ValueError(f"Target {self.name!r}: acc_words must be at least 1, or None")
+        if self.launch_overhead is not None and int(self.launch_overhead) < 0:
+            raise ValueError(f"Target {self.name!r}: launch_overhead must be 0 or more, or None")
 
     @property
     def one_engine(self) -> bool:

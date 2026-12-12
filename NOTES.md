@@ -160,6 +160,35 @@ them. Each one is a single place to change if the team decides differently.
 * Tests: 14, one or more per rule, plus 400 random plans on random targets that must pass the check,
   cover every job's work exactly, respect dependencies and never overlap in time.
 
+## A whole launch: one START, one DONE, flags per core (not released yet)
+
+* Why: Alosh, 11 Dec 2026, answer 2 (approved): one global START for all cores, one global DONE when
+  all have finished; each core's flags (err, clip, winit, div, S) readable separately and ORed into one
+  launch status.  Answers 3 and 4: no signalling between cores on v4.10, so a cross-core dependency is a
+  launch boundary, and a read of a word another core writes in the same launch is refused.
+* `src/sf/kernels/_launch.py`: a `Launch` is a static table of `Task`s (core, program name, turn,
+  block, cycles, optional start, args, read / write / scratch ranges, shared input).  `check()` runs the
+  placement (Sudoku) check on the target and the race check on the memory map (one core = one unit);
+  `run(runner)` re-checks, starts every listed core on the same cycle, ends at the slowest, and reads
+  each core's flags once.  The table only names programs; none is written here.
+* Timing: turns on a core run in order, the tasks of a turn start together, a refill of the same block
+  waits for it, a given start is kept (the planner's schedule).  Launch time = slowest core +
+  `Target.launch_overhead` (START to first instruction plus the status read at DONE), which is `None`
+  until measured and then left out, and the report says so.
+* Status: `Flags.from_stat` reads STAT f=0 as in the v4.10 reference ({err[15], out_cnt[14:10],
+  in_cnt[9:5], clip[4], winit[3], div[2], any S[1], any R[0]}).  Driver policy, our proposal to confirm
+  with Alosh: err and winit refuse the launch's results (`SFLaunchError` with `.status`; `strict=False`
+  returns the status), clip and div are reported, S sends those outputs back to the host, R is
+  information.
+* Runners: `runner(core, tasks) -> CoreResult(cycles, flags)`.  The default uses the table's cycles and
+  raises no flags; a simulator or the board plugs in the same way.
+* Plans: `launches_from_plan(plan)` gives one launch per launch level with the planner's start cycles;
+  `run_plan(plan)` runs them in order.  Each launch's core time equals the planner's figure.  Planner
+  steps have no addresses yet, so their race check has nothing to compare (reported as such).
+* Tests: 19, including the STAT bit positions, checks refusing before anything starts, the flag policy,
+  the ORed status on random flags, and 300 random plans whose launches pass both checks and keep the
+  planner's cycles.
+
 ## Race check before launch (not released yet)
 
 * Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
