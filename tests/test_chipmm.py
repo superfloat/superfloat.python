@@ -128,7 +128,7 @@ def test_detached_hardware_keeps_the_host_emulation(mm):
     import sf
     from sf.kernels._runtime import HardwareAtreides
     HardwareAtreides.attach_library(None)
-    with sf.errstate(all="ignore"):
+    with sf.errstate(all="ignore"), pytest.warns(sf.SFHostFallbackWarning, match="matmul_wide"):
         a = sf.from_codes(np.ones((8, 8), int), sf.sf16, device="atreides-hw")
         assert sf.matmul(a, a, accumulate="wide").status.exact
 
@@ -164,7 +164,7 @@ def test_hugging_face_gpt2_code_on_the_chip_is_bit_identical(mm):
         with torch.no_grad():
             want = model(ids).logits
             torch._dynamo.reset()
-            with sf.config(default_device="atreides-hw", preflight="ignore"):
+            with sf.config(default_device="atreides-hw", preflight="ignore", hw_fallback="ignore"):
                 got = torch.compile(model, backend="superfloat")(ids).logits
     finally:
         HardwareAtreides.attach_library(None)

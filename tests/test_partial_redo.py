@@ -160,7 +160,7 @@ def test_on_the_chip_model_the_window_is_bit_identical_and_cheaper(chip):
         runner = _core.DeviceRunner("atreides-hw")
         runner.partial_redo = partial
         chip.clear()
-        with sf.config(preflight="ignore"):
+        with sf.config(preflight="ignore", hw_fallback="ignore"):   # the bias add runs on the host by design
             r = _core.wide_linear(x, w, b, 16, runner=runner)
         res[partial] = (r, list(chip))
     (part, cp), (whole, cw) = res[True], res[False]

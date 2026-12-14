@@ -86,7 +86,7 @@ def main(argv=None) -> int:
                 th = time.time() - t
                 c0 = cycles[0]
                 t = time.time()
-                with sf.config(default_device="atreides-hw", preflight="ignore"):
+                with sf.config(default_device="atreides-hw", preflight="ignore", hw_fallback="ignore"):   # bias adds: host by design
                     chip = compiled(chunk, labels=chunk)
                 tc = time.time() - t
                 same = torch.equal(host.logits, chip.logits)

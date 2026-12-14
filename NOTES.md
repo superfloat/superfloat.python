@@ -3,6 +3,17 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## atreides-hw says when it ran on the host (hw_fallback, 3 Dec 2026)
+
+* Before: a built-in op on `atreides-hw` with no chip program attached (`HardwareAtreides.attach_library`) ran on
+  the host emulation silently, and the result still said `device='atreides-hw'`.  A user could believe a model ran
+  on the chip when nothing did.  Kernels were already strict (no driver: `SFDeviceError`).
+* Now `sf.config(hw_fallback=...)`: `"warn"` (default, `SFHostFallbackWarning`), `"raise"` (`SFDeviceError`) or
+  `"ignore"`.  The bits are unchanged either way.  `HardwareAtreides.host_fallbacks` counts fallbacks per op, so a
+  report can say what ran where.  The tools and tests that attach only `matmul_wide` set `"ignore"`: the bias add
+  after POP is a host op by design (Alosh's GPT-2 split), and they report it.
+* tests/test_hw_fallback.py: warn gives the same bits and counts; raise refuses and counts nothing; ignore is silent
+  and counts; an attached program is not a fallback.
 ## Checking the compiler end to end (tools/check_compiler.py, 3 Dec 2026)
 
 * `python tools/check_compiler.py --compiler "<command>"` runs every kernel in `examples/sfir/` through six

@@ -53,7 +53,7 @@ def test_the_ops_the_chip_has_still_run(name):
     a, b = _pair(name)
     h_a, h_b = a.to("host"), b.to("host")
     n0 = dev.launches
-    with sf.errstate(all="ignore"), sf.config(preflight="ignore"):
+    with sf.errstate(all="ignore"), sf.config(preflight="ignore", hw_fallback="ignore"):
         for fn in (lambda x, y: x + y, lambda x, y: x - y, lambda x, y: x * y,
                    lambda x, y: sf.fma(x, y, y), lambda x, y: -x, lambda x, y: abs(x),
                    lambda x, y: x ** 3, lambda x, y: x.sum(), lambda x, y: sf.dot(x, y),

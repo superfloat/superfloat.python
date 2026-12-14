@@ -84,6 +84,11 @@ class SFDeviceOverflowWarning(SFWarning):
     """Saturation detected in a heavy op from result.status (Stage 1.1)."""
 
 
+class SFHostFallbackWarning(SFWarning):
+    """A built-in op on ``atreides-hw`` ran on the host emulation because no chip program
+    is attached for it: the bits are the chip's, but nothing ran on the chip (no cycles)."""
+
+
 class SFPreflightWarning(SFWarning):
     """The pre-flight probe suspects a heavy op will saturate everywhere (a
     sample, not a proof); the op is launched anyway (Stage 1.1)."""
@@ -97,5 +102,5 @@ __all__ = [
     "SFUnderflowError", "SFUnderflowWarning",
     "SFZeroDivisionError", "SFZeroDivisionWarning",
     "SFInvalidError", "SFInvalidWarning",
-    "SFDeviceOverflowWarning", "SFPreflightWarning",
+    "SFDeviceOverflowWarning", "SFPreflightWarning", "SFHostFallbackWarning",
 ]

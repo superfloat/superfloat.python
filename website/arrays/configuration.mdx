@@ -56,6 +56,10 @@ sf.getconfig()
   Stage 3: how the simulator executes kernels.
 </ParamField>
 
+<ParamField path="hw_fallback" type='"warn" | "raise" | "ignore"' default="warn">
+  What `atreides-hw` does with a built-in op (a matmul, an add, ...) that has no chip program attached. `"warn"` raises `SFHostFallbackWarning` and runs it on the host emulation: the bits are the chip's, but nothing ran on the chip and no cycles are counted. `"raise"` refuses with `SFDeviceError`. `"ignore"` runs it silently. Every fallback is counted per op in `sf.HardwareAtreides.host_fallbacks`. Today the chip library has a program for wide matmuls only, so a converted model's bias adds always fall back (by design: Alosh's GPT-2 split keeps them on the host).
+</ParamField>
+
 ## The error policy is separate
 
 `sf.config` controls the device path. What happens on an event (raise, warn, ignore) is `sf.seterr` / `sf.errstate`, documented under [Error policy](/errors/policy). The two compose: pre-flight decides whether to launch, and the policy decides how an event is surfaced, before or after.
