@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "Install sf from the repository. Python 3.10 or newer, NumPy is the only runtime dependency."
+description: "pip install superfloat. Python 3.10 or newer, NumPy is the only runtime dependency."
 ---
 
 ## Requirements
@@ -12,34 +12,38 @@ description: "Install sf from the repository. Python 3.10 or newer, NumPy is the
 
 ## Install
 
+```bash
+pip install superfloat                 # the library: import sf
+pip install "superfloat[torch]"        # with PyTorch, for sf.torch
+```
+
+```python
+import sf
+sf.sf16(0.5) + sf.sf16(0.25)
+# sf16(0.75)
+```
+
+## From a checkout (development)
+
 <Steps>
   <Step title="Clone the repository">
     ```bash
-    git clone https://github.com/aloshdenny/superfloat.python
+    git clone https://github.com/superfloat/superfloat.python
     cd superfloat.python
     ```
   </Step>
   <Step title="Install in a virtual environment">
     ```bash
     python3 -m venv .venv && source .venv/bin/activate
-    pip install -e .
-    ```
-
-    Add `[test]` to also get pytest and hypothesis, or `[torch]` for the PyTorch integration:
-
-    ```bash
     pip install -e ".[test]"
     pip install -e ".[torch]" --extra-index-url https://download.pytorch.org/whl/cpu
     ```
   </Step>
-  <Step title="Check it works">
-    ```python
-    import sf
-    sf.sf16(0.5) + sf.sf16(0.25)
-    # sf16(0.75)
-    ```
-  </Step>
 </Steps>
+
+## The chip model (optional)
+
+`sft.run_on_chip` runs a model on superfloat.sim, Superfloat's cycle-accurate model of the Atreides chip. It is Superfloat's SDK, not on PyPI: build it from its checkout with the same Python you run sf with, and put its `python/` folder on `PYTHONPATH`. The chip's matmul programs come from a superfloat.gpu checkout named by `SUPERFLOAT_GPU`. See [Run on the chip model](/guides/chip).
 
 ## Run the tests
 

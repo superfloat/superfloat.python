@@ -105,8 +105,7 @@ def run_on_chip(model: torch.nn.Module, *args, mode: str = "fast", clock_hz: flo
 
     ``model`` must be converted with ``accumulate="wide"`` (``sft.convert(model, "sf16", accumulate="wide")``).
     ``tokens`` (default: the element count of an integer first argument, such as ``input_ids``) sets the
-    report's tokens/s.  ``clock_hz``: the chip clock the time is reported at (50 MHz: the 130 nm OpenFrame
-    target).  ``gpu``: a superfloat.gpu checkout (default ``$SUPERFLOAT_GPU``); ``sim``: a superfloat.sim
+    report's tokens/s.  ``clock_hz``: the chip clock the time is reported at (default 50 MHz).  ``gpu``: a superfloat.gpu checkout (default ``$SUPERFLOAT_GPU``); ``sim``: a superfloat.sim
     ``Chip`` to use.  Inference only (no gradients).  The chip library is detached again on return.
     """
     import sf

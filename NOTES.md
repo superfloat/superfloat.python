@@ -3,6 +3,17 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## Release 0.17.0 (3 Dec 2026; spec stays 1.11.0)
+
+The Python side of the chip workflow, closed while the compiler is built (Kartik, 3 Dec: about 4 to 6 months).
+What 0.17.0 adds on top of 0.16.0 on PyPI (which is the 18 Nov code), newest first below:
+`sft.run_on_chip` and `ChipReport`; fast mode; packed weights and the gemv fallback in the chip library;
+`sf.config(hw_fallback=...)`; `tools/check_compiler.py`.  Also in 0.17.0 since 0.16.0 (merged 29 Nov): SF IR JSON
+and the Atreides driver (spec 1.10.1, 1.11.0), GPT-2 on superfloat.sim, partial redo, integer softmax / GELU / SiLU
+under torch.compile, integer LayerNorm and RMSNorm with the rounding fix.  No op or golden vector changed.  Docs:
+install from PyPI, a "Run on the chip model" guide, the status page rewritten (it replaces PR #25), the kernels
+guide no longer says the driver is missing.
+
 ## sft.run_on_chip: the public way to run on the chip model (3 Dec 2026)
 
 * `out, report = sft.run_on_chip(model, input_ids)` on a model converted with `accumulate="wide"`.  It builds a
@@ -11,7 +22,7 @@ them. Each one is a single place to change if the team decides differently.
   this took private imports, `attach_library`, `sf.config(default_device=...)` and hand-counted cycles
   (tools/gpt2_on_chip.py).
 * `ChipReport`: chip calls, launches (and how many were simulated), cycles, MACs, cycles per MAC, time on the chip
-  at `clock_hz` (default 50 MHz, the 130 nm OpenFrame target) and tokens/s when the token count is known, the
+  at `clock_hz` (default 50 MHz) and tokens/s when the token count is known, the
   largest matmul shapes with their kernel (gemm / gemv, packed, gemv fallback), torch.compile's coverage, and the
   built-in ops that ran on the host emulation (today the bias adds: a host op by design).  It always prints the bus
   note: the chip has no tensor memory, so the cycles are bus-bound.

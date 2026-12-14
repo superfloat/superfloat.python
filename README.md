@@ -59,6 +59,18 @@ out = fast(x)
 sft.last_status(model)                                 # per-layer saturation report
 ```
 
+On the chip model (superfloat.sim, Superfloat's cycle-accurate model of
+Atreides v4.9.2), in one call:
+
+```python
+model = sft.convert(model, "sf16", accumulate="wide")  # the chip's MX engine
+out, report = sft.run_on_chip(model, input_ids)        # every wide matmul on the chip model
+print(report)                                          # cycles, time at 50 MHz, what ran on the host
+```
+
+The output is bit-identical to `model(input_ids)` on the host. See
+`website/guides/chip.mdx` for what it needs and what it measures.
+
 Weights and activations are scaled so the chip's -1..1 range is used well,
 and by default the scale leaves enough headroom that nothing can saturate
 inside a layer. Training still works (straight-through gradients).
@@ -83,8 +95,11 @@ r.status, r.cycles                                     # exact events, simulated
 There is also a CUDA-style `@sf.kernel` with `thread_idx`, shared memory and
 barriers. Kernels run on a simulator today (`atreides-sim`) which has two
 independent back ends, a Python interpreter and generated C, that must agree
-bit for bit. `atreides-hw` is reserved for the real chip and waits for its
-driver.
+bit for bit. On `atreides-hw` a kernel goes through the Atreides driver
+(built): SF IR JSON, then the compiler (`superfloat-compile`, in progress), then
+the chip. Until the compiler is ready, `atreides-hw` kernels stop with "the
+Atreides compiler is not installed"; `python tools/check_compiler.py` is the
+end-to-end check the compiler has to pass. User kernels run at sf16.
 
 ## Install and run
 
@@ -133,11 +148,12 @@ each reviewed independently with all findings fixed.
 
 Not done:
 
-* Running on the real chip. Everything above is proved on the host, a mock
-  and a simulator. The hardware gate needs the custom compiler, a driver to
-  attach, and answers to the open hardware questions (division and sqrt
-  fault values, accumulation order and width, `mat_fma` meaning, readable
-  flags). See `NOTES.md`.
+* Running on silicon or an FPGA. Models run on superfloat.sim, the
+  cycle-accurate chip model (`sft.run_on_chip`); a board needs its own runner
+  for the driver.
+* Compiling user kernels: the compiler (`superfloat-compile`) is in progress.
+  Everything around it is built: SF IR JSON, the driver, the simulator runner
+  and `tools/check_compiler.py`.
 * Stage 1.2 diagnostics (`sf.explain`) and Stage 2.3 PyTorch device tensors,
   deferred on purpose.
 

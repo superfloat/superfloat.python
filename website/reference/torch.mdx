@@ -25,6 +25,8 @@ description: "5. Stage 2: `sf.torch` (import as `sft`)"
 | `sft.fit_widths(model, evaluate, sensitivity, max_loss, widths=(8, 16), ...)` | `choose_widths`, then measured on the whole model, the budget corrected until the measured loss holds (`rounds=4`). |
 | `sft.autocast(dtype="sf16", scale=, headroom=, prefix="autocast.", *, accumulate="chain", shift=None)` | Context manager / decorator routing `F.linear`, `F.conv2d`, `matmul`, `@`, `mm`, `bmm` to the SF ops. |
 | `torch.compile(model, backend="superfloat")` | SF nodes run through the Stage 1.1 heavy-op path on `default_device`; the rest stays on CPU. Inference only. |
+| `sft.run_on_chip(model, *args, mode="fast", clock_hz=50e6, tokens=None, gpu=None, sim=None, check_rate=0.01, version="v4.9.2", **kwargs)` | Runs `model(*args, **kwargs)` with every wide matmul on superfloat.sim (the chip's gemm and gemv programs); returns `(output, ChipReport)`. Bit-identical to the host emulation. The model must be converted with `accumulate="wide"`. See [Run on the chip model](/guides/chip). |
+| `sft.ChipReport` | `calls`, `launches`, `simulated`, `cycles`, `macs`, `cycles_per_mac`, `chip_seconds` (at `clock_hz`), `tokens`, `tokens_per_second`, `by_shape` (one dict per matmul shape: kernel, packed, gemv fallback, cycles), `host_ops` (ops that ran on the host emulation), `graph` (compile coverage), `wall_seconds`. `print(report)` summarises it. |
 | `sft.compile_report()`, `sft.compile_reports()` | `GraphReport(on_device, host_emulated, cpu, unconverted)` for the last / all compiled graphs. |
 | `sft.last_status(model=None)` | Most recent `SFLayerStatus` per layer name. |
 | `sft.capture_status()` | Context manager collecting the statuses of one request (thread / task local). |
