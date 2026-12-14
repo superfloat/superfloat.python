@@ -24,7 +24,7 @@ and how long it runs.
     print(st)
 
 Timing.  START reaches every listed core on the same cycle.  On a core, the turns run one after another;
-the tasks of one turn start together, a task on the same block as an earlier one in that turn (a refill)
+the tasks of one turn start together, a task on the same block as an earlier one in that turn
 starts when it is free, and a task that gives its own ``start`` keeps it (the planner's schedule).  DONE
 comes when the last core has finished.  Launch time = the slowest core + ``Target.launch_overhead``
 (START to the first instruction, plus reading the status at DONE).  That overhead is not measured yet:
@@ -314,7 +314,7 @@ class Launch:
         seen = set()
         for t in self.tasks:
             key = (t.core, t.turn, _block(t, self.target))
-            if key in seen:            # the same block again in the same turn: a refill, run in order
+            if key in seen:            # the same block again in the same turn: run in order
                 continue
             seen.add(key)
             r0, c0, rr, cc = key[2]
