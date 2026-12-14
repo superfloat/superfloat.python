@@ -108,7 +108,9 @@ def from_sf(a, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     return torch.from_numpy(np.asarray(a.numpy())).to(dtype)
 
 
-__all__ = ["ConfigPlan", "LayerDesc", "Preferences", "choose_config", "plan_configs", "CostTable", "WidthPlan", "choose_widths", "cost_table", "fit_widths", "layer_sensitivity",
+from ._chip import ChipReport, run_on_chip  # noqa: E402
+
+__all__ = ["run_on_chip", "ChipReport", "ConfigPlan", "LayerDesc", "Preferences", "choose_config", "plan_configs", "CostTable", "WidthPlan", "choose_widths", "cost_table", "fit_widths", "layer_sensitivity",
            "matmul_layers", "int_softmax", "int_gelu", "int_silu", "int_norm", "dequantize_mxfp4", "load_mxfp4", "quantize_mxfp4", "quantize", "linear", "matmul", "attention", "to_sf", "from_sf", "SFLinear", "SFConv2d", "SFHFConv1D", "SFConfig", "convert", "find_lm_heads",
            "conversion_report", "ConversionReport", "autocast", "last_status", "reset_status", "capture_status",
            "SFLayerStatus", "compile_report", "compile_reports", "GraphReport"]

@@ -3,6 +3,22 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## sft.run_on_chip: the public way to run on the chip model (3 Dec 2026)
+
+* `out, report = sft.run_on_chip(model, input_ids)` on a model converted with `accumulate="wide"`.  It builds a
+  `ChipMatmul` (fast mode by default), attaches it as `atreides-hw`'s chip library, compiles with
+  `backend="superfloat"`, runs, and detaches again (the previous library and fallback counts are restored).  Before,
+  this took private imports, `attach_library`, `sf.config(default_device=...)` and hand-counted cycles
+  (tools/gpt2_on_chip.py).
+* `ChipReport`: chip calls, launches (and how many were simulated), cycles, MACs, cycles per MAC, time on the chip
+  at `clock_hz` (default 50 MHz, the 130 nm OpenFrame target) and tokens/s when the token count is known, the
+  largest matmul shapes with their kernel (gemm / gemv, packed, gemv fallback), torch.compile's coverage, and the
+  built-in ops that ran on the host emulation (today the bias adds: a host op by design).  It always prints the bus
+  note: the chip has no tensor memory, so the cycles are bus-bound.
+* Refuses a model that is not converted for the MX engine (no layer with `accumulate="wide"`).  Inference only.
+* Measured (3 Dec, 2-core VM): GPT-2 small, 8 tokens, logits bit-identical to `model(ids)`, 2,717,563,679 cycles,
+  0.147 tokens/s at 50 MHz, 13.6 s wall.
+
 ## Fast mode for chip-model runs (3 Dec 2026)
 
 * Measured 2 Dec on superfloat.sim: a launch's cycles, bus reads and writes depend on its shape (program and block
