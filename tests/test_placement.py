@@ -1,10 +1,8 @@
-"""The placement check (sf.kernels._placement) on one-engine and independent-rectangle targets.
+"""The placement check (sf.kernels._placement) on one-engine targets.
 
-Rules (Alosh, 10 and 11 Dec 2026).  One engine (today's v4.10 core): same-input blocks may share rows
-(column splitting); columns are never shared; different inputs need their own rows and columns
-(block-diagonal packing).  Independent rectangles (being tested): on the g grid, at most R at once,
-no overlap, rows and columns shared only if the target's line limits allow it.  The targets below are
-made up for the tests, except V410_2NM.
+Rules (today's v4.10 core): same-input blocks may share rows (column splitting); columns are never
+shared; different inputs need their own rows and columns (block-diagonal packing).  The targets below
+are made up for the tests, except V410_2NM.
 """
 from __future__ import annotations
 
@@ -14,10 +12,9 @@ import numpy as np
 import pytest
 
 from sf.kernels import _placement as P
-from sf.kernels._target import V410_2NM, Target, being_tested
+from sf.kernels._target import V410_2NM, Target
 
 ONE = replace(V410_2NM, name="test-one", cores=4)
-RECT = being_tested(32, 4, ONE)
 
 
 def pl(t=ONE):
@@ -101,37 +98,6 @@ def test_other_cores_do_not_clash_and_the_chip_figure_adds_them_up():
     assert rep.chip_busy[0] == 0.5
 
 
-# ---------- independent rectangles (being tested) ----------
-
-def test_rectangles_on_the_grid_pass():
-    p = pl(RECT)
-    for k in range(4):
-        p.add(f"R{k}", core=0, turn=0, row=32 * k, col=32 * k, rows=32, cols=32)
-    assert P.check(p).busy[(0, 0)] == 0.25
-
-
-def test_rectangles_off_the_grid_are_refused():
-    with pytest.raises(P.SFPlacementError, match="not on the 32 x 32 grid"):
-        P.check(pl(RECT).add("A", core=0, turn=0, row=0, col=0, rows=20, cols=32))
-
-
-def test_more_than_r_rectangles_at_once_are_refused():
-    t = being_tested(16, 4, ONE)
-    p = P.Placement(t)
-    for k in range(5):
-        p.add(f"R{k}", core=0, turn=0, row=16 * k, col=16 * k, rows=16, cols=16)
-    with pytest.raises(P.SFPlacementError, match="5 rectangles, but .* runs at most 4 at once"):
-        P.check(p)
-
-
-def test_rectangles_follow_the_line_limits():
-    p = pl(RECT).add("A", core=0, turn=0, row=0, col=0, rows=32, cols=32) \
-                .add("B", core=0, turn=0, row=0, col=64, rows=32, cols=32)
-    with pytest.raises(P.SFPlacementError, match="may not share a row"):
-        P.check(p)
-    P.check(P.Placement(replace(RECT, rects_share_rows=True), p.blocks))
-
-
 def test_a_small_and_a_rectangular_core():
     small = Target("test-small", cores=2, rows=16, cols=16)
     with pytest.raises(P.SFPlacementError, match=r"outside the core's 16 x 16 array on test-small"):
@@ -144,11 +110,10 @@ def test_a_small_and_a_rectangular_core():
 
 
 def test_targets_need_real_numbers():
-    for bad in (dict(cores=0), dict(rows=0), dict(grid=0), dict(max_rects=0), dict(grid=48), dict(acc_words=0)):
+    for bad in (dict(cores=0), dict(rows=0), dict(acc_words=0)):
         with pytest.raises(ValueError):
             replace(V410_2NM, **bad)
     assert "128 cores of 128 x 128, one engine" in str(V410_2NM)
-    assert "up to 8 independent rectangles on a 16 x 16 grid" in str(being_tested(16, 8))
 
 
 def test_bad_blocks_are_refused():
@@ -169,13 +134,8 @@ def test_the_map_draws_the_layout():
 
 def _random_target(rng):
     rows, cols = int(rng.choice([16, 32, 64, 96, 128])), int(rng.choice([16, 32, 64, 128]))
-    base = Target("rand", cores=int(rng.integers(1, 4)), rows=rows, cols=cols,
+    return Target("rand", cores=int(rng.integers(1, 4)), rows=rows, cols=cols,
                   column_split=bool(rng.random() < 0.8), block_diagonal=bool(rng.random() < 0.8))
-    if rng.random() < 0.5:
-        return base
-    g = int(rng.choice([8, 16]))
-    return replace(base, grid=g, max_rects=int(rng.integers(2, 6)),
-                   rects_share_rows=bool(rng.random() < 0.2), rects_share_cols=bool(rng.random() < 0.2))
 
 
 def test_the_check_agrees_with_a_line_by_line_check_on_random_targets_and_layouts():
@@ -184,12 +144,10 @@ def test_the_check_agrees_with_a_line_by_line_check_on_random_targets_and_layout
     for _ in range(3000):
         t = _random_target(rng)
         p = P.Placement(t)
-        step = 1 if t.one_engine else t.grid
+        step = 1
         for k in range(int(rng.integers(1, 6))):
             rows = step * int(rng.integers(1, t.rows // step // 2 + 2))
             cols = step * int(rng.integers(1, t.cols // step // 2 + 2))
-            if rng.random() < 0.1:
-                rows += 1                                   # sometimes off the grid
             p.add(f"J{k}", core=int(rng.integers(0, t.cores + 1 if rng.random() < 0.1 else t.cores)),
                   turn=int(rng.integers(0, 2)), row=step * int(rng.integers(0, t.rows // step)),
                   col=step * int(rng.integers(0, t.cols // step)), rows=rows, cols=cols,

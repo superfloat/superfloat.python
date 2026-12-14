@@ -1,22 +1,17 @@
-"""Planner v0: place matmul jobs on a target's cores, following Alosh's rules (11 Dec 2026).
+"""Planner v0: place matmul jobs on a target's cores.
 
-The rules, whatever the hardware:
+The rules:
 1. Big dense layers get full tiles, with as many tokens per tile as the accumulators allow.
 2. Jobs that read the same input are packed side by side as column splits.
-3. Small independent jobs are packed as rectangles on separate rows and columns, sized to the grid the
-   target offers (block-diagonal packing on today's one-engine core).
-4. Where the target has independent rectangles, each one refills and drains on its own static schedule:
-   a finished rectangle reloads with the next job while the others still stream.
-5. Across cores, work is spread out; a job that needs another job's result goes in a later launch
+3. Small jobs with different inputs are packed block-diagonally, each on its own rows and columns.
+4. Across cores, work is spread out; a job that needs another job's result goes in a later launch
    (no signalling between cores on v4.10).
 
 Every hardware number comes from the ``Target``.  Cycles are a model, not a measurement: a weight tile
 with M tokens costs ``M + clear - 1`` (see ``_target.py``); the first weight load of a launch is not
 counted.  Every plan goes through the placement check before it is returned.
 
-Not modelled yet: how accumulators are shared between independent rectangles (each piece is allowed the
-core's whole pool), rectangles sharing lines when a target allows it (v0 always places them
-diagonally), and splitting a job's inputs (k) across cores, which would need a reduction step.
+Not modelled yet: splitting a job's inputs (k) across cores, which would need a reduction step.
 
     from sf.kernels._planner import Job, plan
     from sf.kernels._target import V410_2NM
@@ -26,7 +21,7 @@ diagonally), and splitting a job's inputs (k) across cores, which would need a r
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from ._placement import Placement, check
 from ._target import Target
@@ -60,7 +55,7 @@ class Step:
     launch: int
     core: int
     phase: int
-    kind: str           # "full tiles", "packed" (one engine) or "rectangle" (independent rectangles)
+    kind: str           # "full tiles" or "packed"
     piece: str
     rect: tuple         # (row, col, rows, cols) on the core
     parts: tuple        # ((job name, columns), ...) side by side
@@ -130,20 +125,9 @@ class _Piece:
 
 
 @dataclass
-class _Rect:
-    row: int
-    col: int
-    rows: int
-    cols: int
-    free_at: int
-
-
-@dataclass
 class _Phase:
     start: int
     end: int
-    open_rects: bool                      # an independent-rectangle phase that can still take work
-    rects: list = field(default_factory=list)
 
 
 def _passes(m: int, m_max: int | None) -> list:
@@ -232,100 +216,54 @@ def _plan_launch(li: int, jobs, t: Target, steps: list):
     whole = []          # (cost, kind, payload): items that take a whole core for their time
 
     for p in [p for p in pieces if p.big]:                 # rule 1: full tiles, most tokens per tile
-        rr = min(p.k, t.rows) if t.one_engine else t.round_up(min(p.k, t.rows))
-        cc = p.n if t.one_engine else t.round_up(p.n)
+        rr = min(p.k, t.rows)
+        cc = p.n
         ktiles = -(-p.k // t.rows)
         cost, tiles, tpt = _cost(t, p.m, rr, cc, p.n, ktiles)
         whole.append((cost, "full tiles", [(p, (0, 0, rr, cc), tiles, tpt)]))
 
     small = [p for p in pieces if not p.big]
-    if t.one_engine:                                         # rule 3 on one engine: block-diagonal packs
-        packs = []
-        for p in sorted(small, key=lambda q: (-q.m, -q.k * q.n, q.name)):
-            for pk in packs:
-                if (pk["rows"] + p.k <= t.rows and pk["cols"] + p.n <= t.cols
-                        and (t.block_diagonal or pk["items"][0].input == p.input is not None)):
-                    pk["items"].append(p)
-                    pk["rows"] += p.k
-                    pk["cols"] += p.n
-                    break
-            else:
-                packs.append({"items": [p], "rows": p.k, "cols": p.n})
+    # rule 3: block-diagonal packs
+    packs = []
+    for p in sorted(small, key=lambda q: (-q.m, -q.k * q.n, q.name)):
         for pk in packs:
-            m = max(p.m for p in pk["items"])
-            cost, tiles, tpt = _cost(t, m, t.rows, t.cols, pk["cols"])
-            placed, r0, c0 = [], 0, 0
-            for p in pk["items"]:
-                placed.append((p, (r0, c0, p.k, p.n), tiles, min(p.m, tpt)))
-                r0, c0 = r0 + p.k, c0 + p.n
-            whole.append((cost, "packed", placed))
+            if (pk["rows"] + p.k <= t.rows and pk["cols"] + p.n <= t.cols
+                    and (t.block_diagonal or pk["items"][0].input == p.input is not None)):
+                pk["items"].append(p)
+                pk["rows"] += p.k
+                pk["cols"] += p.n
+                break
+        else:
+            packs.append({"items": [p], "rows": p.k, "cols": p.n})
+    for pk in packs:
+        m = max(p.m for p in pk["items"])
+        cost, tiles, tpt = _cost(t, m, t.rows, t.cols, pk["cols"])
+        placed, r0, c0 = [], 0, 0
+        for p in pk["items"]:
+            placed.append((p, (r0, c0, p.k, p.n), tiles, min(p.m, tpt)))
+            r0, c0 = r0 + p.k, c0 + p.n
+        whole.append((cost, "packed", placed))
 
-    for cost, kind, placed in sorted(whole, key=lambda w: (-w[0], w[2][0][0].name)):   # rule 5: spread
+    for cost, kind, placed in sorted(whole, key=lambda w: (-w[0], w[2][0][0].name)):   # rule 4: spread
         ci = min(range(t.cores), key=lambda c: (cores[c]["end"], c))
         core = cores[ci]
         start = core["end"]
-        core["phases"].append(_Phase(start, start + cost, False))
+        core["phases"].append(_Phase(start, start + cost))
         core["end"] = start + cost
         for p, rect, tiles, tpt in placed:
             steps.append(Step(li, ci, len(core["phases"]) - 1, kind, p.name, rect, tuple(p.parts), p.k, p.m,
                               tiles, tpt, start, start + cost))
-
-    if not t.one_engine:                                     # rules 3 and 4 on independent rectangles
-        def own(p):
-            pr, pc = t.round_up(p.k), t.round_up(p.n)
-            return pr, pc, _cost(t, p.m, pr, pc, p.n)
-
-        for p in sorted(small, key=lambda q: (-own(q)[2][0], q.name)):
-            pr, pc, (pcost, ptiles, ptpt) = own(p)
-            best = None
-            for ci, core in enumerate(cores):
-                ph = core["phases"][-1] if core["phases"] and core["phases"][-1].open_rects else None
-                if ph is not None:
-                    if (len(ph.rects) < t.max_rects and sum(r.rows for r in ph.rects) + pr <= t.rows
-                            and sum(r.cols for r in ph.rects) + pc <= t.cols):
-                        cand = (ph.start + pcost, 0, ci, ("new rect", None))
-                        best = min(best, cand) if best else cand
-                    for ri, r in enumerate(ph.rects):
-                        if r.rows >= pr and r.cols >= pc:
-                            c2 = _cost(t, p.m, r.rows, r.cols, p.n)
-                            cand = (r.free_at + c2[0], 1, ci, ("reuse", ri))
-                            best = min(best, cand) if best else cand
-                cand = (core["end"] + pcost, 2, ci, ("new phase", None))
-                best = min(best, cand) if best else cand
-            finish, _, ci, (how, ri) = best
-            core = cores[ci]
-            if how == "new phase":
-                core["phases"].append(_Phase(core["end"], core["end"], True))
-            ph = core["phases"][-1]
-            if how == "reuse":
-                r = ph.rects[ri]
-                cost, tiles, tpt = _cost(t, p.m, r.rows, r.cols, p.n)
-            else:
-                r = _Rect(sum(x.rows for x in ph.rects), sum(x.cols for x in ph.rects), pr, pc, ph.start)
-                ph.rects.append(r)
-                cost, tiles, tpt = pcost, ptiles, ptpt
-            start = r.free_at
-            r.free_at = start + cost
-            ph.end = max(ph.end, r.free_at)
-            core["end"] = max(core["end"], ph.end)
-            steps.append(Step(li, ci, len(core["phases"]) - 1, "rectangle", p.name, (r.row, r.col, r.rows, r.cols),
-                              tuple(p.parts), p.k, p.m, tiles, tpt, start, start + cost))
 
     pl = Placement(t)                                        # every plan goes through the check
     for s in steps:
         if s.launch != li:
             continue
         r0, c0, rr, cc = s.rect
-        if t.one_engine:
-            col = c0
-            for jn, c in s.parts:
-                pl.add(f"{s.piece}/{jn}", core=s.core, turn=s.phase, row=r0, col=col, rows=rr, cols=c,
-                       input=next(j.input for j in jobs if j.name == jn), cycles=s.end - s.start)
-                col += c
-        else:
-            name = f"rect {s.core}.{s.phase}.{r0}.{c0}"
-            if not any(b.name == name for b in pl.blocks):
-                pl.add(name, core=s.core, turn=s.phase, row=r0, col=c0, rows=rr, cols=cc)
+        col = c0
+        for jn, c in s.parts:
+            pl.add(f"{s.piece}/{jn}", core=s.core, turn=s.phase, row=r0, col=col, rows=rr, cols=c,
+                   input=next(j.input for j in jobs if j.name == jn), cycles=s.end - s.start)
+            col += c
     return max((c["end"] for c in cores), default=0), check(pl)
 
 

@@ -15,9 +15,7 @@ from sf.kernels._launch import (CLEAN, FLAG_NAMES, CoreResult, Flags, Launch, la
 from sf.kernels._placement import SFPlacementError
 from sf.kernels._planner import Job, plan
 from sf.kernels._races import SFRaceError
-from sf.kernels._target import V410_2NM, Target, being_tested
-
-RECTS = being_tested(32, 8)
+from sf.kernels._target import V410_2NM, Target
 
 
 def _flags_runner(flags_by_core, cycles=100):
@@ -66,19 +64,19 @@ def test_every_core_starts_together_and_done_waits_for_the_slowest():
     assert st2.cycles == 457 and st2.overhead_counted and "+ 50 START / DONE" in str(st2)
 
 
-def test_turns_run_in_order_and_a_refill_waits_for_its_block():
-    L = Launch(RECTS)
+def test_turns_run_in_order_and_a_later_task_waits_for_its_block():
+    L = Launch(V410_2NM)
     L.core(0, "a", turn=0, block=(0, 0, 32, 32), cycles=100)
     L.core(0, "b", turn=0, block=(32, 32, 32, 32), cycles=60)
-    L.core(0, "a2", turn=0, block=(0, 0, 32, 32), cycles=50)      # refill of the first rectangle
+    L.core(0, "a2", turn=0, block=(0, 0, 32, 32), cycles=50)      # the same block again
     L.core(0, "c", turn=1, block=(0, 0, 128, 128), cycles=30)     # the next turn starts when turn 0 ends
-    times = {t.program: (s, e) for t, s, e in schedule(L.tasks, RECTS)}
+    times = {t.program: (s, e) for t, s, e in schedule(L.tasks, V410_2NM)}
     assert times == {"a": (0, 100), "b": (0, 60), "a2": (100, 150), "c": (150, 180)}
     assert L.run().core_cycles == 180
 
 
 def test_a_task_keeps_its_own_start_cycle():
-    L = Launch(RECTS).core(0, "late", block=(0, 0, 32, 32), cycles=10, start=500)
+    L = Launch(V410_2NM).core(0, "late", block=(0, 0, 32, 32), cycles=10, start=500)
     assert L.run().core_cycles == 510
 
 
@@ -217,7 +215,7 @@ def test_the_runner_must_answer_with_a_core_result():
 def test_a_plan_runs_launch_by_launch_and_matches_the_planner_model():
     jobs = [Job("q", k=768, n=64, m=512, input="x"), Job("k", k=768, n=64, m=512, input="x"),
             Job("ffn", k=768, n=3072, m=512, after=("q",))]
-    for t in (V410_2NM, RECTS):
+    for t in (V410_2NM,):
         p = plan(jobs, t)
         ls = launches_from_plan(p)
         assert [L.index for L in ls] == [0, 1] and sum(len(L.tasks) for L in ls) == len(p.steps)
@@ -261,7 +259,7 @@ def test_every_random_plan_passes_the_launch_checks_and_keeps_its_cycles():
     for trial in range(300):
         base = Target("rand", cores=int(rng.integers(1, 5)), rows=int(rng.choice([32, 64, 128])),
                       cols=int(rng.choice([32, 64, 128])), acc_words=int(rng.choice([4096, 131_072])))
-        t = base if rng.random() < 0.5 else being_tested(int(rng.choice([8, 16, 32])), int(rng.integers(2, 9)), base)
+        t = base
         p = plan(_random_jobs(rng, t), t)
         r = run_plan(p)                                          # raises if a launch check refuses
         assert [st.core_cycles for st in r.launches] == p.launch_cycles, trial

@@ -1,17 +1,11 @@
-"""Placement check: is this layout of work inside a chip's cores allowed?  (Alosh, 10 and 11 Dec 2026.)
+"""Placement check: is this layout of work inside a chip's cores allowed?
 
-Every number comes from a ``Target`` (``_target.py``).  The rules depend on the kind of core:
-
-One engine (today's v4.10 core, ``max_rects == 1``): the whole array is one engine, and blocks in the
-same core and turn run in it together.  Inputs flow along the rows and running totals down the columns,
+Every number comes from a ``Target`` (``_target.py``).  Today's v4.10 core is one engine: the whole
+array is one engine, and blocks in the same core and turn run in it together.  Inputs flow along the rows and running totals down the columns,
 so:
 * two blocks may share rows only when they read the SAME input (column splitting, ``input=`` equal);
 * two blocks may never share columns (their totals would mix);
 * blocks with different inputs need their own rows and columns (block-diagonal packing).
-
-Independent rectangles (the design being tested, ``max_rects > 1``): each block is one rectangle that
-runs as its own engine.  Rectangles sit on the target's g x g grid, at most R per core and turn, may not
-overlap, and may share a row or a column only if the target's line limits allow it.
 
 Turns: blocks in different turns never clash (they run one after the other).  This module checks a
 layout; the planner (``_planner.py``) chooses one.
@@ -44,7 +38,7 @@ class Block:
     col: int
     rows: int
     cols: int
-    input: str | None = None   # blocks that read the same input may share rows (one-engine targets)
+    input: str | None = None   # blocks that read the same input may share rows
     cycles: int = 0            # optional: how long it runs, to weight the busy figure across turns
 
     @property
@@ -132,8 +126,6 @@ def _limit_problems(pl: Placement) -> list:
             problems.append(f"{b}: turn numbers start at 0")
         if not 0 <= b.core < t.cores:
             problems.append(f"{b}: {t.name} has cores 0..{t.cores - 1}")
-        if not t.one_engine and any(v % t.grid for v in (b.row, b.col, b.rows, b.cols)):
-            problems.append(f"{b}: not on the {t.grid} x {t.grid} grid")
     return problems
 
 
@@ -146,25 +138,17 @@ def _pair_problems(t: Target, a: Block, b: Block, c: int, turn: int) -> list:
     out = []
     r_span = _span("row", max(a.row, b.row), min(a.row_end, b.row_end))
     c_span = _span("column", max(a.col, b.col), min(a.col_end, b.col_end))
-    if t.one_engine:
-        same_input = a.input is not None and a.input == b.input
-        if rows and not (t.column_split and same_input):
-            why = ("they read different inputs" if t.column_split else "this target has no column splitting")
-            out.append(f"{a.name} and {b.name} share {r_span} {where}, but {why}: "
-                       f"run them in different turns, or give each its own rows")
-        if cols:
-            out.append(f"{a.name} and {b.name} share {c_span} {where}: their totals would mix; "
-                       f"move one to other columns or another turn")
-        if not rows and not cols and not same_input and not t.block_diagonal:
-            out.append(f"{a.name} and {b.name} read different inputs {where}, and this target has no "
-                       f"block-diagonal packing")
-    else:
-        if rows and not t.rects_share_rows:
-            out.append(f"{a.name} and {b.name} share {r_span} {where}: rectangles on this target may not "
-                       f"share a row; move one diagonally or to another turn")
-        if cols and not t.rects_share_cols:
-            out.append(f"{a.name} and {b.name} share {c_span} {where}: rectangles on this target may not "
-                       f"share a column; move one diagonally or to another turn")
+    same_input = a.input is not None and a.input == b.input
+    if rows and not (t.column_split and same_input):
+        why = ("they read different inputs" if t.column_split else "this target has no column splitting")
+        out.append(f"{a.name} and {b.name} share {r_span} {where}, but {why}: "
+                   f"run them in different turns, or give each its own rows")
+    if cols:
+        out.append(f"{a.name} and {b.name} share {c_span} {where}: their totals would mix; "
+                   f"move one to other columns or another turn")
+    if not rows and not cols and not same_input and not t.block_diagonal:
+        out.append(f"{a.name} and {b.name} read different inputs {where}, and this target has no "
+                   f"block-diagonal packing")
     return out
 
 
@@ -176,9 +160,6 @@ def check(pl: Placement) -> Report:
     for b in pl.blocks:
         groups.setdefault((b.core, b.turn), []).append(b)
     for (c, turn), bs in sorted(groups.items()):
-        if not t.one_engine and len(bs) > t.max_rects:
-            problems.append(f"core {c}, turn {turn}: {len(bs)} rectangles, but {t.name} runs at most "
-                            f"{t.max_rects} at once")
         for i in range(len(bs)):
             for j in range(i + 1, len(bs)):
                 problems += _pair_problems(t, bs[i], bs[j], c, turn)
@@ -213,14 +194,10 @@ def brute_force(pl: Placement) -> bool:
         if b.rows < 1 or b.cols < 1 or b.row < 0 or b.col < 0 or b.row_end > t.rows or b.col_end > t.cols \
                 or b.turn < 0 or not 0 <= b.core < t.cores:
             return False
-        if not t.one_engine and any(v % t.grid for v in (b.row, b.col, b.rows, b.cols)):
-            return False
     by_turn = {}
     for b in pl.blocks:
         by_turn.setdefault((b.core, b.turn), []).append(b)
     for bs in by_turn.values():
-        if not t.one_engine and len(bs) > t.max_rects:
-            return False
         row_users, col_users = {}, {}
         for b in bs:
             for r in range(b.row, b.row_end):
@@ -240,12 +217,9 @@ def brute_force(pl: Placement) -> bool:
                 r, c = k in share_row or k[::-1] in share_row, k in share_col or k[::-1] in share_col
                 if r and c:
                     return False
-                if t.one_engine:
-                    same = a.input is not None and a.input == b.input
-                    if (r and not (t.column_split and same)) or c:
-                        return False
-                    if not r and not c and not same and not t.block_diagonal:
-                        return False
-                elif (r and not t.rects_share_rows) or (c and not t.rects_share_cols):
+                same = a.input is not None and a.input == b.input
+                if (r and not (t.column_split and same)) or c:
+                    return False
+                if not r and not c and not same and not t.block_diagonal:
                     return False
     return True
