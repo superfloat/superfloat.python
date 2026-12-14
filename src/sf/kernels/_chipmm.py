@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .._errors import SFDeviceError, SFUnsupportedError
+from . import _races
 
 N = 8                       # columns per block (one per thread), K values per chunk, tokens per gemm block
 MAX_BLOCKS = 31
@@ -185,7 +186,7 @@ class ChipMatmul:
     """
 
     def __init__(self, gpu: str | None = None, sim=None, version: str = "v4.9.2", packed="auto",
-                 mode: str = "sim", check_rate: float = 0.01, seed: int = 0) -> None:
+                 mode: str = "sim", check_rate: float = 0.01, seed: int = 0, race_check: bool = True) -> None:
         """``mode="sim"``: every launch runs on superfloat.sim and the outputs come from it.
 
         ``mode="fast"``: the outputs come from sf's MX model (``matmul_wide_codes``), which equals the chip
@@ -194,10 +195,15 @@ class ChipMatmul:
         2026).  Every launch that is simulated (the first of each shape, and ``check_rate`` of the rest at
         random) is compared with the MX model bit for bit, and any difference raises ``SFDeviceError``.
         Exact cycles with the host simulator's speed: GPT-2, 256 tokens, 64 s instead of hours.
+
+        ``race_check`` (default on): before each launch, prove that no two blocks write the same words and
+        that no block reads words another block writes (``sf.kernels._races``); a plan that fails raises
+        ``SFRaceError`` and never runs.  Two units writing one address is undefined behaviour on the chip.
         """
         if mode not in ("sim", "fast"):
             raise ValueError(f'mode must be "sim" or "fast", not {mode!r}')
-        self.mode, self.check_rate = mode, float(check_rate)
+        self.mode, self.check_rate, self.race_check = mode, float(check_rate), bool(race_check)
+        self.last_proof = None             # the race check's summary for the last launch
         self._rng = np.random.default_rng(seed)
         self._cycles: dict = {}            # fast mode: (program, blocks) -> superfloat.sim's report for that shape
         self.version = version
@@ -263,7 +269,7 @@ class ChipMatmul:
             blocks = [(m0, n0) for m0 in range(0, Mp, tm) for n0 in range(0, Np, N)]
         i = 0
         while i < len(blocks):
-            win, wbase, xbase, placed = _Window(), {}, {}, []
+            win, wbase, xbase, placed, regions = _Window(), {}, {}, [], []
             while i < len(blocks) and win.blocks < MAX_BLOCKS:
                 m0, n0 = blocks[i]
                 need = ([(x_words, True)] if m0 not in xbase else []) + \
@@ -279,11 +285,14 @@ class ChipMatmul:
                 sb, yb = win.alloc(tm * N), win.alloc(tm * N)
                 win.put(sb, ((S[m0:m0 + tm, n0:n0 + N] & 63) | slots).reshape(-1))
                 win.put(4 * win.blocks, [xbase[m0], wbase[n0], yb, sb])
+                regions.append((win.blocks, xbase[m0], x_words, wbase[n0], w_words, sb, yb, tm * N))
                 win.blocks += 1
                 placed.append((m0, n0, yb))
                 i += 1
             if not placed:
                 raise SFUnsupportedError(f"one block of a {Kp}-deep matmul does not fit in the 64K-word window")
+            if self.race_check:
+                self.last_proof = _races.check(window_plan(regions), target="v4.9.2")
             if self.mode == "sim":
                 self._launch(prog, win)
                 mem = self.chip.memory()
@@ -318,6 +327,20 @@ class ChipMatmul:
         chip.load_data(win.words[:win.top].astype(np.uint16).tolist(), base=0)
         self.report.launches.append(chip.launch(N * win.blocks))
         self.report.simulated += 1
+
+
+def window_plan(regions) -> "_races.LaunchPlan":
+    """One launch's race plan: each block reads its table entry, x, weights and POP operands, writes its outputs.
+
+    ``regions``: (block, x base, x words, weight base, weight words, POP base, output base, words per block).
+    Blocks are the units: any two may run at once on different tiles, and tiles cannot sync.
+    """
+    plan = _races.LaunchPlan()
+    for b, xb, xw, wb, ww, sb, yb, n in regions:
+        unit = f"block {b}"
+        plan.read(unit, 4 * b, 4, "table entry").read(unit, xb, xw, "x").read(unit, wb, ww, "weights")
+        plan.read(unit, sb, n, "POP operands").write(unit, yb, n, "outputs")
+    return plan
 
 
 def library(mm: ChipMatmul | None = None, check: bool = False) -> dict:

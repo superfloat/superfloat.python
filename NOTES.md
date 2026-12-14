@@ -90,6 +90,156 @@ guide no longer says the driver is missing.
 * tests/test_check_compiler.py checks each failure lands at its stage (compiler error, wrong target, one wrong
   code, missing compiler) with the stand-in compiler; skipped unless superfloat.sim is importable.
 
+## Placement inside a core (MXU): the row / column rule (not released yet)
+
+* Why: Alosh, 10 Dec 2026.  A developer may give a workload any i x j block of an MXU's 128 x 128
+  array (any size, not only whole 32 x 32 macros; aligned blocks are the fastest and lowest power).
+  Two workloads running at the same time cannot share a row or a column (the "Sudoku" rule); clashing
+  workloads run one after the other (asynchronous scheduling).  The best set and order is picked by
+  the compiler ("automatic gear") or the developer ("manual gear"); his scheduling method is still
+  being designed.  This only checks a placement; it does not choose one.
+* `src/sf/kernels/_placement.py`: a `Placement` of blocks (name, MXU, turn, row, col, rows, cols,
+  optional cycles); `check(placement)` raises `SFPlacementError` for two blocks in the same MXU and
+  turn sharing any row or column, overlapping cells, blocks outside the array, empty blocks or a name
+  used twice.  Blocks in different turns or MXUs never clash.  The `Report` gives the share of the
+  array in use per MXU and turn, overall per MXU (weighted by cycles when every block gives them),
+  the blocks that are not 32-aligned, and a text map (`report.map(mxu, turn)`).
+* Our reading, to confirm with Alosh: inputs run along rows and totals down columns, which is why a
+  shared row or column clashes; whether one shared row or column is also a clash is open, so the
+  default is strict and `shared_line_ok=True` allows exactly one shared line.  Range 1 to 128 for i
+  and j is our reading of his message.
+* A test checks the rule against a row-by-row walk on 3,000 random placements.
+
+### Update, later on 10 Dec: every number comes from a chip spec
+
+* Why: Alosh, 10 Dec 2026.  There will be chip classes: edge (about 10 W), desktop or industrial
+  (about 125 W) and data centre (above 685 W), with different core counts and core sizes.  So
+  hard-coding 128 cores, a 128 x 128 core or a 32 x 32 macro is not viable.  The developer is given
+  a spec (core count, core size) and the compiler allocates inside it; the scheduling rule is the
+  same on every chip.
+* `ChipSpec(name, cores, rows, cols, preferred_block=None)`.  `Placement(spec)` places blocks with
+  `core=` (was `mxu=`); every bound, the core range and the busy figures come from the spec.  The
+  report adds `chip_busy` (share of all the chip's cells in use per turn).  `ATREIDES_2NM` (128
+  cores of 128 x 128) is kept as the one real example, not as a default.
+* No block size is assumed any more.  `preferred_block` is optional and off by default; if a chip
+  names one, blocks that miss it are listed, never refused.
+* Open, for Alosh: can one chip mix core sizes (the spec assumes one size per chip), can a core be
+  a rectangle (the check already allows it), and will a chip publish a preferred block size?
+* Tests: 18, including a small and a rectangular made-up chip, and the row-by-row comparison on
+  3,000 random chips and placements.
+
+### Update, 11 Dec: a target description, and column splits are allowed
+
+* Why: Alosh, 11 Dec 2026.  Today's core is one engine (the whole array is one rectangle) that can
+  hold several jobs at once in two free ways: column splitting (jobs that read the same input sit side
+  by side and share the rows) and block-diagonal packing (different inputs, own rows and columns).
+  Being tested: any i x j rectangle on a grid g (8, 16 or 32) as its own engine, up to R (4 to 32) at
+  once.  "Make the planner place g x g rectangles with g, R and the line limits read from the target
+  description; when the hardware choice lands, change the target, not the planner."
+* `src/sf/kernels/_target.py`: `Target(name, cores, rows, cols, grid, max_rects, column_split,
+  block_diagonal, rects_share_rows, rects_share_cols, acc_words, clear_full, clear_fit)`.
+  `V410_2NM` (128 cores of 128 x 128, one engine, 131,072 accumulator words = 1,024 tokens per full
+  tile) and `being_tested(g, R)`.  Replaces yesterday's `ChipSpec`.
+* The check now follows the target.  One engine: same-input blocks (`input=`) may share rows; columns
+  are never shared; different inputs need their own rows and columns.  This fixes yesterday's version,
+  which refused column splits.  `shared_line_ok` is gone (Alosh's answer settles it).  Independent
+  rectangles: on the g grid, at most R per core and turn, rows / columns shared only if the line limits
+  allow (default no: our reading of "line limits", to confirm).
+* Tests: 20, including 3,000 random targets and layouts checked line by line.
+
+## Planner v0: placing jobs on a target (not released yet)
+
+* Why: Alosh, 11 Dec 2026.  The scheduler's rules are clear whatever the hardware: (1) big dense layers
+  get full tiles and as many tokens per tile as the accumulators allow; (2) problems sharing an input
+  go side by side as column splits; (3) small independent problems go on separate rows and columns,
+  sized to the grid; (4) each rectangle refills and drains on its own static schedule, so finished
+  pieces reload while others stream; (5) across cores, spread the work, with launch boundaries between
+  dependent steps for now.
+* `src/sf/kernels/_planner.py`: `Job(name, k, n, m, input=None, after=())` and `plan(jobs, target)`.
+  Jobs with the same input are grouped (they must agree on k and m).  A group that uses every row or
+  column of a core is cut into full-width stripes; each stripe keeps its k loop on one core, with
+  tokens per tile capped by the accumulators (1,024 on V410_2NM).  Smaller groups are packed
+  block-diagonally on a one-engine target, or get their own grid-sized rectangle on an
+  independent-rectangle target, where a rectangle that finishes takes the next job (earliest finish
+  first).  Whole-core work is spread longest first.  Dependent jobs go in later launches.
+* Every plan goes through the placement check before it is returned.  `Plan` gives the steps
+  (launch, core, phase, rectangle, tiles, tokens per tile, start, end), cycles per launch, chip use and
+  a readable summary.
+* Cycles are the model in `_target.py` (M + clear - 1 per tile), not measurements; the first weight
+  load is not counted.  Not modelled yet: accumulator sharing between rectangles, rectangles sharing
+  lines, and splitting k across cores (needs a reduction step, so a launch boundary).
+* Tests: 14, one or more per rule, plus 400 random plans on random targets that must pass the check,
+  cover every job's work exactly, respect dependencies and never overlap in time.
+
+## A whole launch: one START, one DONE, flags per core (not released yet)
+
+* Why: Alosh, 11 Dec 2026, answer 2 (approved): one global START for all cores, one global DONE when
+  all have finished; each core's flags (err, clip, winit, div, S) readable separately and ORed into one
+  launch status.  Answers 3 and 4: no signalling between cores on v4.10, so a cross-core dependency is a
+  launch boundary, and a read of a word another core writes in the same launch is refused.
+* `src/sf/kernels/_launch.py`: a `Launch` is a static table of `Task`s (core, program name, turn,
+  block, cycles, optional start, args, read / write / scratch ranges, shared input).  `check()` runs the
+  placement (Sudoku) check on the target and the race check on the memory map (one core = one unit);
+  `run(runner)` re-checks, starts every listed core on the same cycle, ends at the slowest, and reads
+  each core's flags once.  The table only names programs; none is written here.
+* Timing: turns on a core run in order, the tasks of a turn start together, a refill of the same block
+  waits for it, a given start is kept (the planner's schedule).  Launch time = slowest core +
+  `Target.launch_overhead` (START to first instruction plus the status read at DONE), which is `None`
+  until measured and then left out, and the report says so.
+* Status: `Flags.from_stat` reads STAT f=0 as in the v4.10 reference ({err[15], out_cnt[14:10],
+  in_cnt[9:5], clip[4], winit[3], div[2], any S[1], any R[0]}).  Driver policy, our proposal to confirm
+  with Alosh: err and winit refuse the launch's results (`SFLaunchError` with `.status`; `strict=False`
+  returns the status), clip and div are reported, S sends those outputs back to the host, R is
+  information.
+* Runners: `runner(core, tasks) -> CoreResult(cycles, flags)`.  The default uses the table's cycles and
+  raises no flags; a simulator or the board plugs in the same way.
+* Plans: `launches_from_plan(plan)` gives one launch per launch level with the planner's start cycles;
+  `run_plan(plan)` runs them in order.  Each launch's core time equals the planner's figure.  Planner
+  steps have no addresses yet, so their race check has nothing to compare (reported as such).
+* Tests: 19, including the STAT bit positions, checks refusing before anything starts, the flag policy,
+  the ORed status on random flags, and 300 random plans whose launches pass both checks and keep the
+  planner's cycles.
+
+## Race check before launch (not released yet)
+
+* Why: Alosh, 9 Dec 2026 (answers 12 to 14, `from-alosh/2026-12-09-answers-to-16-questions.txt` in the
+  working folder): two units writing the same address in one launch is undefined behaviour; there is
+  no on-chip check and none is planned; Stage 3 forbids it in the driver, proves every plan race-free
+  before launch, and tests the error case.  No formal tools exist on the RTL, so the proof is at the
+  plan level.
+* `src/sf/kernels/_races.py`: a `LaunchPlan` lists each unit's read and write ranges for one launch;
+  `check(plan, target)` raises `SFRaceError` (a `SFDeviceError`) for a write / write overlap between
+  units, a read / write overlap between units, a range outside 0x0000..0xFFFF, a range in a reserved
+  window (v4.9.2: 0xFFC0..0xFFFF, the scratchpad), or a scratchpad range past 64 words (Ra[5:0]
+  aliases).  A unit may reuse its own words.  The check sweeps sorted intervals, so it compares every
+  overlapping pair: for that plan it is a proof, not a sample.  A test checks it against a word-by-word
+  walk on 3,000 random plans.
+* Units: a block on the v4.9.2 prototype (any two blocks may sit on different tiles at once, and tiles
+  cannot sync), an MXU on v4.10 / the production die (one thread = one MXU, answer 4).
+* Our choice, to confirm with Alosh: a read of a word another unit writes in the same launch is
+  refused too (no sync between units, so the reader's value would depend on the schedule).
+* `ChipMatmul` builds each launch's plan from its window (`window_plan`) and checks it before running
+  (`race_check=True` by default; `mm.last_proof` holds the summary).  The existing layout passes on
+  every shape in tests/test_chipmm.py.
+* The error on superfloat.sim (tests/test_races.py, run with the check bypassed): two gemm blocks
+  pointed at one output region.  Block 1 overwrites all 64 of block 0's outputs and the launch ends
+  normally, no flag: the loss is silent.
+
+
+### Update, 11 Dec: the address width and memory regions are settings
+
+* Why: Alosh, 11 Dec 2026, answer 5.  The production address map is still being settled (base
+  registers per core from the launch table, DMA into a local window, or wider address registers; it
+  changes the instruction set, so it needs his sign-off).  Until then: make the address width and the
+  region list (HBM, on-die SRAM, per-core scratchpad and accumulators) parameters, and keep the 16-bit
+  model for testing against superfloat.sim's v4.10 target.  He also confirmed rule 2 (a core may not
+  read words another core writes in the same launch).
+* `MemoryMap(name, address_bits, regions, scratch_words)` and `Region(name, start, words, per_unit,
+  reserved, why)`.  A range must sit inside one region; reserved regions are refused; `per_unit`
+  regions are private to each core, so they never race.  No regions: the whole space is one shared
+  region.  `MAPS` holds the 16-bit v4.9.2 and v4.10 models (`PROFILES` is kept as an older name);
+  `check(plan, target)` takes one of their names or any `MemoryMap`.
+* Tests: 15 (was 11), including a made-up 32-bit map and random plans on a made-up 16-bit map.
 ## SF IR JSON and the Atreides driver (spec 1.10.1 and 1.11.0, not released yet)
 
 * sf writes each traced kernel as SF IR JSON (`src/sf/kernels/_irjson.py`, format "sfir" version 1),
