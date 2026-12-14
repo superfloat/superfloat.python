@@ -47,7 +47,7 @@ On GPT-2 small with 256 tokens, fast mode took about a minute on a 2-core machin
 
 ## Reading the numbers
 
-- **The chip is bus-bound.** Atreides v4.9.2 has no on-chip memory for tensors: every weight and activation crosses the 16-bit pin bus at about 7.7 cycles a word. Most layers run at about 2.1 to 2.5 cycles per multiply-accumulate. The time on the chip is `cycles / clock_hz` (50 MHz by default, the 130 nm OpenFrame target), for the matmuls only.
+- **The chip is bus-bound.** Atreides v4.9.2 has no on-chip memory for tensors: every weight and activation crosses the 16-bit pin bus at about 7.7 cycles a word. Most layers run at about 2.1 to 2.5 cycles per multiply-accumulate. The time on the chip is `cycles / clock_hz` (50 MHz by default), for the matmuls only.
 - **Packed weights.** Even widths below sf16 (sf4 to sf14) send weights packed, n bits each. Measured: decode (gemv) 1.64x fewer cycles at sf8 and 1.21x at sf12. sf16 is not packed.
 - **The 64K-word window.** One launch holds its weights and activations in the chip's 64K-word address space. Above a depth (K) of about 4,080, an 8-token block no longer fits, and sf runs one token at a time (gemv) with the same bits, up to K of about 7,260 (Qwen2.5-0.5B, TinyLlama, Qwen3-1.7B and Gemma-3-1B fit). Deeper layers (Llama-3.2-1B, SmolLM2-1.7B, Qwen2.5-1.5B) are refused until the chip's programs change. Layers above K of about 2,000 also use fewer of the chip's four tiles, so they cost more cycles per MAC (GPT-2's MLP down-projection: 4.06).
 

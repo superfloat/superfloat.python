@@ -22,7 +22,7 @@ guide no longer says the driver is missing.
   this took private imports, `attach_library`, `sf.config(default_device=...)` and hand-counted cycles
   (tools/gpt2_on_chip.py).
 * `ChipReport`: chip calls, launches (and how many were simulated), cycles, MACs, cycles per MAC, time on the chip
-  at `clock_hz` (default 50 MHz, the 130 nm OpenFrame target) and tokens/s when the token count is known, the
+  at `clock_hz` (default 50 MHz) and tokens/s when the token count is known, the
   largest matmul shapes with their kernel (gemm / gemv, packed, gemv fallback), torch.compile's coverage, and the
   built-in ops that ran on the host emulation (today the bias adds: a host op by design).  It always prints the bus
   note: the chip has no tensor memory, so the cycles are bus-bound.
