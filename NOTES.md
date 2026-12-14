@@ -3,6 +3,24 @@
 Decisions the spec left open or did not state, and how this code resolves
 them. Each one is a single place to change if the team decides differently.
 
+## Checking the compiler end to end (tools/check_compiler.py, 3 Dec 2026)
+
+* `python tools/check_compiler.py --compiler "<command>"` runs every kernel in `examples/sfir/` through six
+  stages and reports the first that fails: sfir (tools/check_sfir.py's checks), compile (the agreed CLI:
+  `--target=T`, SF IR on stdin, kernel file on stdout), kernel (`read_kernel`: format, target, 512 words,
+  parameter block, launch rule), plan (`plan_launch` with the example's inputs and grid), run (every launch on
+  superfloat.sim) and bits (every output code equal to expected.json, sf's host reference).  Exit code 0 only
+  when every kernel passes; `--json` writes the results for CI; `--fake` self-tests with the stand-in compiler.
+  `--no-sim DIR` is for a machine without superfloat.sim (it is private): stages 1 to 4, then a run file per
+  kernel that someone with the simulator checks with `python tools/make_chip_run.py --sim DIR/<kernel>.run.json`.
+  A fresh compile cache is used each run, so a stale kernel file is never reused.
+* This is the finish line for the compiler's first milestone: all six examples PASS.  The six need 16 of the
+  47 ops (param, const, program_id, arange, iadd, imul, icmp, load, store, add, fma, reshape, broadcast, dot,
+  dot_wide, for), in four levels: axpy and add; dot_chain (dot); gemv_wide and gemm_wide (dot_wide, the MX
+  engine); dot_k_tiles (for, SF IR format_version 2).
+* tests/test_check_compiler.py checks each failure lands at its stage (compiler error, wrong target, one wrong
+  code, missing compiler) with the stand-in compiler; skipped unless superfloat.sim is importable.
+
 ## SF IR JSON and the Atreides driver (spec 1.10.1 and 1.11.0, not released yet)
 
 * sf writes each traced kernel as SF IR JSON (`src/sf/kernels/_irjson.py`, format "sfir" version 1),
