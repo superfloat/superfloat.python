@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .._errors import SFUnsupportedError
+from .._errors import SFDeviceError, SFUnsupportedError
 
 N = 8                       # columns per block (one per thread), K values per chunk, tokens per gemm block
 MAX_BLOCKS = 31
@@ -94,6 +94,7 @@ class Report:
     kernel: str = ""
     launches: list = field(default_factory=list)   # superfloat.sim's report per launch
     packed: bool = False                           # weights went in packed (n/2 words per 8 values)
+    simulated: int = 0                             # launches that really ran on superfloat.sim (fast mode: fewer)
     fallback: bool = False                         # several tokens ran as gemv: an 8-token gemm block did not fit
 
     @property
@@ -183,7 +184,23 @@ class ChipMatmul:
     are padded with zeros to whole tiles of 8.
     """
 
-    def __init__(self, gpu: str | None = None, sim=None, version: str = "v4.9.2", packed="auto") -> None:
+    def __init__(self, gpu: str | None = None, sim=None, version: str = "v4.9.2", packed="auto",
+                 mode: str = "sim", check_rate: float = 0.01, seed: int = 0) -> None:
+        """``mode="sim"``: every launch runs on superfloat.sim and the outputs come from it.
+
+        ``mode="fast"``: the outputs come from sf's MX model (``matmul_wide_codes``), which equals the chip
+        bit for bit, and a launch's cycles, bus reads and writes come from superfloat.sim, run once per launch
+        shape (program and block count): they do not depend on the data (measured over 5 data sets, 2 Dec
+        2026).  Every launch that is simulated (the first of each shape, and ``check_rate`` of the rest at
+        random) is compared with the MX model bit for bit, and any difference raises ``SFDeviceError``.
+        Exact cycles with the host simulator's speed: GPT-2, 256 tokens, 64 s instead of hours.
+        """
+        if mode not in ("sim", "fast"):
+            raise ValueError(f'mode must be "sim" or "fast", not {mode!r}')
+        self.mode, self.check_rate = mode, float(check_rate)
+        self._rng = np.random.default_rng(seed)
+        self._cycles: dict = {}            # fast mode: (program, blocks) -> superfloat.sim's report for that shape
+        self.version = version
         self.K = _kernels(gpu)
         if sim is None:
             from ._chipsim import _chip_class
@@ -238,6 +255,7 @@ class ChipMatmul:
         self.report = Report("gemv" if gemv else "gemm", packed=packed, fallback=gemv and M > 1)
         x_words = Kp * tm
         out = np.zeros((Mp, Np), np.int64)
+        ref = None                                                 # fast mode: the MX model's answer, padded
         slots = (np.arange(tm)[:, None] << 8)                      # POP operand: slot t << 8 | (shift & 63)
         if gemv:      # tokens share a column tile's weights within a launch (weights are 8x a token's words)
             blocks = [(m0, n0) for n0 in range(0, Np, N) for m0 in range(0, Mp, tm)]
@@ -266,10 +284,31 @@ class ChipMatmul:
                 i += 1
             if not placed:
                 raise SFUnsupportedError(f"one block of a {Kp}-deep matmul does not fit in the 64K-word window")
-            self._launch(prog, win)
-            mem = self.chip.memory()
+            if self.mode == "sim":
+                self._launch(prog, win)
+                mem = self.chip.memory()
+                for m0, n0, yb in placed:
+                    out[m0:m0 + tm, n0:n0 + N] = decode(mem[yb:yb + tm * N], bits).reshape(tm, N)
+                continue
+            if ref is None:
+                from .. import _linalg
+                from .._format import FORMATS
+                ref = _linalg.matmul_wide_codes(FORMATS[bits], A, W, S, self.version)[0]
+            shape = (tuple(prog), win.blocks)
+            if shape not in self._cycles or self._rng.random() < self.check_rate:
+                self._launch(prog, win)
+                self._cycles[shape] = self.report.launches[-1]
+                mem = self.chip.memory()
+                for m0, n0, yb in placed:
+                    got = decode(mem[yb:yb + tm * N], bits).reshape(tm, N)
+                    want = ref[m0:m0 + tm, n0:n0 + N]
+                    if not np.array_equal(got, want):
+                        raise SFDeviceError(f"fast mode check: superfloat.sim differs from the MX model in "
+                                            f"{int((got != want).sum())} of {got.size} outputs (sf{bits}, K={Kp})")
+            else:
+                self.report.launches.append(self._cycles[shape])
             for m0, n0, yb in placed:
-                out[m0:m0 + tm, n0:n0 + N] = decode(mem[yb:yb + tm * N], bits).reshape(tm, N)
+                out[m0:m0 + tm, n0:n0 + N] = ref[m0:m0 + tm, n0:n0 + N]
         return out[:M, :Nc]
 
     def _launch(self, prog, win) -> None:
@@ -278,6 +317,7 @@ class ChipMatmul:
         chip.load_program(prog)
         chip.load_data(win.words[:win.top].astype(np.uint16).tolist(), base=0)
         self.report.launches.append(chip.launch(N * win.blocks))
+        self.report.simulated += 1
 
 
 def library(mm: ChipMatmul | None = None, check: bool = False) -> dict:
@@ -312,6 +352,8 @@ def library(mm: ChipMatmul | None = None, check: bool = False) -> dict:
             out[idx] = mm(A[idx], B[idx], s[idx], fmt.bits)
             total.kernel = mm.report.kernel
             total.launches += mm.report.launches
+            total.simulated += mm.report.simulated
+            total.packed, total.fallback = mm.report.packed, total.fallback or mm.report.fallback
         mm.report = total                              # every batch element's launches
         if check:
             ref, _ = _linalg.matmul_wide_codes(fmt, a, b, s, "v4.9.2")
