@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "superfloat"
-version = "0.17.0"
-description = "sf: the Python library for Superfloat numbers (sf4 to sf16 fixed point) on the Atreides chip: arrays, PyTorch integration and GPU-style kernels."
+version = "0.17.1"
+description = "Python library for Superfloat, the fixed-point numbers used by the Atreides chip."
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"

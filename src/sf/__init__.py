@@ -34,7 +34,7 @@ from .kernels import (HardwareAtreides, Kernel, LaunchResult, Limits, SimulatorA
                       arange, autotune, barrier, block_dim, block_idx, cdiv, constexpr, jit, kernel,
                       load, predicate, program_id, shared, store, synchronize, thread_idx, fori_loop)
 
-__version__ = "0.17.0"          # sft.run_on_chip, fast mode, packed weights, no silent host fallback, check_compiler
+__version__ = "0.17.1"          # new README and package summary; no code change
 
 # sf.sf4 .. sf.sf16
 globals().update({cls.__name__: cls for cls in DTYPES.values()})
