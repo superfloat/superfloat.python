@@ -1,174 +1,233 @@
-# sf: Superfloat in Python
+# superfloat
 
-`sf` is the Python library for the Superfloat number formats (sf4 to sf16)
-used by the Atreides chip. You write normal Python, NumPy-style arrays,
-PyTorch models or GPU kernels, and `sf` makes sure every number behaves
-exactly as the chip would compute it, bit for bit, and tells you when
-something overflowed, underflowed, divided by zero or went invalid.
+A computer stores a number as bits. A float uses some of those bits to say
+where the point is. Superfloat does not. The point is fixed, so every number is
+an integer divided by a constant.
 
-## What is Superfloat, in one paragraph
+Atreides is a chip designed to compute with these numbers. This library does
+the same arithmetic in Python, on your own computer. You install it as
+`superfloat` and import it as `sf`.
 
-An sf16 value is a 16-bit signed fixed-point number strictly between -1 and 1.
-There is no exponent, no NaN, no infinity. Adding or subtracting can push a
-value past the edge: it then sticks at the largest value (saturates).
-Multiplying two small values can land on 0 (underflows). Dividing `a / b`
-only works when `|a| < |b|`. The chip does exactly this, and so does `sf`.
+```
+pip install superfloat
+```
 
-## What you can do with it
+It needs Python 3.10 or newer, and NumPy.
 
-**1. Scalars** (Stage 1.0)
+## The number
+
+An sf16 number has 16 bits. One bit is the sign. The other 15 hold an integer
+from 0 to 32767. The value is that integer divided by 32768.
+
+To store 0.1, we need 0.1 × 32768 = 3276.8. That is not an integer, so we store
+the nearest one, 3277. Reading it back gives 3277 / 32768 = 0.100006.
 
 ```python
 import sf
 
-a, b = sf.sf16(0.5), sf.sf16(0.25)
-a + b           # sf16(0.75)
-a * b           # sf16(0.125)
-b / a           # sf16(0.5)
-a / b           # SFOverflowError: 2.0 does not fit in sf16
-a < 1           # True, comparisons are exact
-
-with sf.errstate(over="ignore"):     # or just let it saturate, like the chip
-    sf.sf16(0.75) + 0.5              # sf16(0.999969482421875)
+x = sf.sf16(0.1)
+x           # sf16(0.100006103515625)
+x.code      # 3277
 ```
 
-**2. Arrays, matmul, and the device** (Stage 1.1)
+Three things follow from this:
+
+- The gap between one number and the next is always 1 / 32768, about 0.00003.
+- The largest number is 32767 / 32768 = 0.99997. You cannot store 1 or -1.
+- There is no infinity and no NaN.
+
+There are smaller types too, from `sf.sf4` to `sf.sf15`. They work the same way
+with fewer bits. sf8 divides by 128, so it stores 0.1 as 13 / 128 = 0.1016.
+
+## Arithmetic
+
+To add two numbers, add their integers. This is exact, as long as the answer
+fits.
+
+To multiply two numbers, multiply their integers and divide by 32768. Whatever
+is left after the point is dropped, not rounded.
 
 ```python
-x = sf.array([0.10, -0.25, 0.50], dtype=sf.sf16)       # lives on the host
-h = sf.asarray(inputs,  dtype=sf.sf16, device="atreides")
-w = sf.asarray(weights, dtype=sf.sf16, device="atreides")
-y = h @ w                                              # runs on the device
-y.status                                               # what saturated, if anything
-y.numpy()                                              # back to floats
+a = sf.sf16(0.3)    # stored as 9830
+a + a               # sf16(0.5999755859375)
+a * a               # sf16(0.0899658203125)
 ```
 
-Before anything is sent to the device, `sf` checks on the host whether the
-answer is already known (a divide by zero, a result that must saturate, a
-range that cannot saturate). Anything the host can decide never reaches the
-chip. This is the rule the whole device path follows.
+Here 9830 × 9830 / 32768 = 2948.88. The library keeps 2948, and
+2948 / 32768 = 0.08997. A float would give you 0.09. The chip drops the .88, so
+this library drops it too.
 
-**3. PyTorch models** (Stage 2)
+## When the answer does not fit
+
+0.75 + 0.5 = 1.25, and the largest number we can store is 0.99997. The chip
+stores 0.99997 and carries on. On your computer, Python stops with an error, so
+that you notice. If you turn the error off, you get the value the chip stores.
 
 ```python
+b, c = sf.sf16(0.75), sf.sf16(0.5)
+
+b + c                               # SFOverflowError
+
+with sf.errstate(over="ignore"):
+    b + c                           # sf16(0.999969482421875)
+```
+
+There are four cases like this:
+
+| What happened | The value you get | What Python does by default |
+|---|---|---|
+| The answer is too big | The largest number, with the right sign | Stops with `SFOverflowError` |
+| A product is too small to store | 0 | Warns with `SFUnderflowWarning` |
+| You divided by zero | The largest number, with the sign of the top number (0 / 0 gives 0) | Stops with `SFZeroDivisionError` |
+| There is no answer, such as the square root of a negative number | 0 | Stops with `SFInvalidError` |
+
+Dividing `a / b` only fits when `a` is smaller than `b`, ignoring signs. The
+chip has no divide or square root instruction, so those two run only on your
+computer.
+
+You can set each case to `"raise"`, `"warn"` or `"ignore"`. The names are
+`over`, `under`, `divide` and `invalid`.
+
+## Arrays
+
+Arrays work like NumPy arrays. Each element follows the rules above.
+
+```python
+x = sf.array([0.10, -0.25, 0.50], dtype=sf.sf16)
+w = sf.array([0.50, 0.50, 0.50], dtype=sf.sf16)
+
+x * w           # each element times each element
+x @ w           # multiply, then add up: sf16(0.17498779296875)
+x.numpy()       # back to ordinary floats
+```
+
+An array can also be placed on a device. The device named `"atreides"` is a
+stand-in for the chip that runs on your computer.
+
+```python
+xd = sf.asarray([0.75, 0.10], dtype=sf.sf16, device="atreides")
+yd = sf.asarray([0.50, 0.10], dtype=sf.sf16, device="atreides")
+
+r = xd + yd     # [0.99997, 0.20001], with a warning
+r.status        # what is known about answers that did not fit
+```
+
+This differs from the last section. An answer that is too big does not stop
+Python here, because the chip has no way to report it. You get 0.99997, and
+`r.status` tells you what the library could work out. If it can see beforehand
+that every answer will be too big, it refuses to run.
+
+## PyTorch models
+
+```
+pip install "superfloat[torch]"
+```
+
+A model is mostly multiplying and adding, so it can run on these numbers.
+`convert` replaces the layers that do most of that work, `Linear` and `Conv2d`,
+with versions that compute in sf16. The other layers stay in float.
+
+```python
+import torch
 import sf.torch as sft
 
-model = sft.convert(model, dtype=sf.sf16)             # Linear, Conv2d and Hugging Face Conv1D now compute in sf16
-fast = torch.compile(model, backend="superfloat")      # sends the SF layers to the device
-out = fast(x)
-sft.last_status(model)                                 # per-layer saturation report
+model = torch.nn.Sequential(
+    torch.nn.Linear(64, 64), torch.nn.ReLU(), torch.nn.Linear(64, 10))
+
+sf_model = sft.convert(model, dtype=sf.sf16)
+out = sf_model(torch.rand(1, 64))
+sft.last_status(sf_model)       # for each layer, what did not fit
 ```
 
-On the chip model (superfloat.sim, Superfloat's cycle-accurate model of
-Atreides v4.9.2), in one call:
+Weights and inputs in a model can be bigger than 1. So `convert` divides them
+by a constant to bring them inside the range, and multiplies the answer back at
+the end. By default the constant is large enough that no sum inside a layer can
+go past the edge. You can train a converted model too.
+
+To see how much accuracy this costs, we measured GPT-2 on part of the WikiText-2
+test set. The score is perplexity, where lower is better. In float it is 49.538.
+In sf16 it is 49.526, almost the same. This was computed on an ordinary
+computer, not on the chip.
+
+That test used `sft.convert(model, "sf16", accumulate="wide")`. By default, every
+product is cut to 16 bits before it is added. With `"wide"`, the products are added
+up with more bits, and the total is rounded once at the end.
+
+## Your own kernels
+
+A kernel is a small function that runs many times at once, each time on a
+different piece of the data. This one computes `a * x + y`, 256 numbers at a
+time.
 
 ```python
-model = sft.convert(model, "sf16", accumulate="wide")  # the chip's MX engine
-out, report = sft.run_on_chip(model, input_ids)        # every wide matmul on the chip model
-print(report)                                          # cycles, time at 50 MHz, what ran on the host
-```
-
-The output is bit-identical to `model(input_ids)` on the host. See
-`website/guides/chip.mdx` for what it needs and what it measures.
-
-Weights and activations are scaled so the chip's -1..1 range is used well,
-and by default the scale leaves enough headroom that nothing can saturate
-inside a layer. Training still works (straight-through gradients).
-
-**4. Your own GPU kernels** (Stage 3)
-
-```python
-@sf.jit                                                # Triton style
+@sf.jit
 def axpy(a, x_ptr, y_ptr, out_ptr, n, BLOCK: sf.constexpr):
-    offs = sf.program_id(0) * BLOCK + sf.arange(0, BLOCK)
-    mask = offs < n
-    x = sf.load(x_ptr + offs, mask=mask)
-    y = sf.load(y_ptr + offs, mask=mask)
-    sf.store(out_ptr + offs, sf.fma(a, x, y), mask=mask)
+    i = sf.program_id(0) * BLOCK + sf.arange(0, BLOCK)    # which numbers are mine
+    inside = i < n                                        # do not go past the end
+    x = sf.load(x_ptr + i, mask=inside)
+    y = sf.load(y_ptr + i, mask=inside)
+    sf.store(out_ptr + i, sf.fma(a, x, y), mask=inside)   # a * x + y
 
+n = 1000
 dev = sf.device("atreides-sim")
-x, y, out = dev.upload(xs), dev.upload(ys), dev.alloc(n)
+x = dev.upload([0.5] * n)
+y = dev.upload([0.25] * n)
+out = dev.alloc(n)
+
 r = axpy[(sf.cdiv(n, 256),)](sf.sf16(0.75), x, y, out, n, BLOCK=256)
-r.status, r.cycles                                     # exact events, simulated cycles
+dev.download(out)       # every element is 0.625
+r.cycles                # the simulator's count of clock cycles
 ```
 
-There is also a CUDA-style `@sf.kernel` with `thread_idx`, shared memory and
-barriers. Kernels run on a simulator today (`atreides-sim`) which has two
-independent back ends, a Python interpreter and generated C, that must agree
-bit for bit. On `atreides-hw` a kernel goes through the Atreides driver
-(built): SF IR JSON, then the compiler (`superfloat-compile`, in progress), then
-the chip. Until the compiler is ready, `atreides-hw` kernels stop with "the
-Atreides compiler is not installed"; `python tools/check_compiler.py` is the
-end-to-end check the compiler has to pass. User kernels run at sf16.
+If you have used Triton, this is the same style. If you have used CUDA, there is
+`@sf.kernel`, where you write the code for one thread. Kernels work in sf16
+only, and today they run only on the simulator, `"atreides-sim"`.
 
-## Install and run
+## What works and what does not
+
+Works today, on your computer:
+
+- Single numbers and arrays, from sf4 to sf16
+- PyTorch models
+- Your own kernels, on the simulator that comes with this library
+
+Does not work yet:
+
+- Running on a real chip. Every result so far comes from an ordinary computer.
+- Compiling your own kernels for the chip. The compiler is still being written.
+
+`sft.run_on_chip` runs a model on a more detailed model of the chip, which counts
+every clock cycle. That chip model is not on PyPI, so this function does not
+work from `pip install` alone.
+
+## How we check it
+
+We wrote the arithmetic a second time, using exact fractions, and compare the two
+integer by integer. The two must be equal. For sf4 to sf10 we check
+every possible pair of numbers on every change to the code. For sf16 there are
+about 4 billion pairs, so that check runs every night.
+
+## More
+
+- [Documentation](https://docs.superfloat.si)
+- [Every function](https://github.com/superfloat/superfloat.python/blob/main/docs/API.md)
+- [Source code](https://github.com/superfloat/superfloat.python)
+- [How it is tested](https://github.com/superfloat/superfloat.python/blob/main/docs/TESTING.md)
+
+To work on the library itself:
 
 ```
-pip install superfloat               # the library; in Python: import sf
-pip install "superfloat[torch]"      # with PyTorch, for sf.torch
+git clone https://github.com/superfloat/superfloat.python
+cd superfloat.python
+pip install -e ".[test]"
+pytest -m "not slow"
 ```
-
-From a checkout, for development:
-
-```
-pip install -e ".[test]"             # library + test tools
-pip install -e ".[torch]"            # add PyTorch for sf.torch
-pytest                               # the full per-commit suite (about 8 min)
-pytest -m "not slow"                 # quick run while developing (about 40 s)
-python examples/stage_3_tour.py      # see the kernels in action
-```
-
-Only NumPy is required. The C kernel back end needs a C compiler (`cc`).
-
-## Errors: what happens when a number does not fit
-
-| Event | Meaning | Default |
-|---|---|---|
-| overflow | result saturated at the largest value | raise `SFOverflowError` |
-| underflow | result became 0 | warn `SFUnderflowWarning` |
-| divide | divided by zero | raise `SFZeroDivisionError` |
-| invalid | no valid answer (sqrt of a negative) | raise `SFInvalidError` |
-
-Change it per event with `sf.seterr(over="warn")` or inside a block with
-`with sf.errstate(all="ignore"):`. The value you get back is always the
-chip's value; the policy only decides whether Python also raises or warns.
-
-## How it is tested
-
-Every result is compared as integer codes, never with float tolerances,
-against an independent oracle written with exact fractions. 732 tests run
-on every commit (Python 3.10, 3.12, 3.13) and the exhaustive sf16 sweep
-runs nightly. The full matrix of what is checked, against what, at which
-widths and on which target is in [docs/TESTING.md](https://github.com/superfloat/superfloat.python/blob/main/docs/TESTING.md).
-
-## What is done and what is not
-
-Done: Stages 1.0, 1.1, 2 (2.0, 2.1, 2.2) and 3 (3.0 to 3.3) of the plan,
-each reviewed independently with all findings fixed.
-
-Not done:
-
-* Running on silicon or an FPGA. Models run on superfloat.sim, the
-  cycle-accurate chip model (`sft.run_on_chip`); a board needs its own runner
-  for the driver.
-* Compiling user kernels: the compiler (`superfloat-compile`) is in progress.
-  Everything around it is built: SF IR JSON, the driver, the simulator runner
-  and `tools/check_compiler.py`.
-* Stage 1.2 diagnostics (`sf.explain`) and Stage 2.3 PyTorch device tensors,
-  deferred on purpose.
-
-## Documentation
-
-| File | What it holds |
-|---|---|
-| [docs/API.md](https://github.com/superfloat/superfloat.python/blob/main/docs/API.md) | Every function, decorator and object for Stages 1 to 3, with syntax and the Python semantics of SF values. The reference to use when writing tests against the simulator. |
-| [docs/TESTING.md](https://github.com/superfloat/superfloat.python/blob/main/docs/TESTING.md) | The testing matrix, the test files, how to run each gate. |
-| [docs/DETAILS.md](https://github.com/superfloat/superfloat.python/blob/main/docs/DETAILS.md) | Module map, exact semantics tables, every config option, design notes per stage. |
-| [spec/](https://github.com/superfloat/superfloat.python/blob/main/spec/ops.py) | The lowering spec for the compiler: every IR op with operands, results, events, memory effects and legal rewrites, plus golden vectors. Generated pages under `website/compiler/`. Run `python tools/gen_spec.py` after editing `spec/ops.py`. |
-| [NOTES.md](https://github.com/superfloat/superfloat.python/blob/main/NOTES.md) | Design decisions, open hardware questions, review history. |
-| `examples/` | A runnable tour per stage. |
-| `website/` | The developer docs site at [docs.superfloat.si](https://docs.superfloat.si) (Mintlify, hand-written). |
 
 ## License
 
-sf is free to use for developing and running software on Atreides hardware, under the [Superfloat SDK License Agreement](https://github.com/superfloat/superfloat.python/blob/main/LICENSE). Copyright (c) 2026 Superfloat Private Limited ([superfloat.si](https://superfloat.si)).
+You can use it for free to write and run software for Atreides, and for research
+on the number format, on any computer. You cannot use it in a product that runs
+on other hardware, or to design other hardware. The
+[license](https://github.com/superfloat/superfloat.python/blob/main/LICENSE) has
+the full terms. Copyright (c) 2026 Superfloat Private Limited
+([superfloat.si](https://superfloat.si)).
