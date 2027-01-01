@@ -100,24 +100,33 @@ def _guess_tokens(args) -> int | None:
 
 def run_on_chip(model: torch.nn.Module, *args, mode: str = "fast", clock_hz: float = 50e6,
                 tokens: int | None = None, gpu: str | None = None, sim=None, check_rate: float = 0.01,
-                version: str = "v4.9.2", **kwargs):
+                version: str = "v4.9.2", kernels: str = "hand", compiler: str | None = None, **kwargs):
     """Run ``model(*args, **kwargs)`` with every wide matmul on the chip model.  Returns ``(output, ChipReport)``.
 
     ``model`` must be converted with ``accumulate="wide"`` (``sft.convert(model, "sf16", accumulate="wide")``).
     ``tokens`` (default: the element count of an integer first argument, such as ``input_ids``) sets the
     report's tokens/s.  ``clock_hz``: the chip clock the time is reported at (default 50 MHz).  ``gpu``: a superfloat.gpu checkout (default ``$SUPERFLOAT_GPU``); ``sim``: a superfloat.sim
     ``Chip`` to use.  Inference only (no gradients).  The chip library is detached again on return.
+    ``kernels``: ``"hand"`` (the chip's hand-written gemv / gemm programs) or ``"compiled"`` (an sf kernel
+    compiled by ``compiler``, default ``$SF_COMPILER``; every launch simulated; experiment).
     """
     import sf
     from ..kernels import _chipmm
     from ..kernels._runtime import HardwareAtreides
     from . import _backend
 
+    if kernels not in ("hand", "compiled"):
+        raise ValueError(f"kernels must be 'hand' or 'compiled', not {kernels!r}")
     if not _is_wide(model):
         raise SFUnsupportedError("run_on_chip needs a model converted for the chip's MX engine: "
                                  "sft.convert(model, \"sf16\", accumulate=\"wide\")")
-    mm = _chipmm.ChipMatmul(gpu=gpu, sim=sim, version=version, mode=mode, check_rate=check_rate)
-    inner = _chipmm.library(mm)["matmul_wide"]
+    if kernels == "compiled":
+        from ..kernels import _sfccmm
+        mm = _sfccmm.SfccMatmul(compiler=compiler, version=version, sim=sim, mode=mode, check_rate=check_rate)
+        inner = _sfccmm.library(mm)["matmul_wide"]
+    else:
+        mm = _chipmm.ChipMatmul(gpu=gpu, sim=sim, version=version, mode=mode, check_rate=check_rate)
+        inner = _chipmm.library(mm)["matmul_wide"]
     rep = ChipReport(version=version, mode=mode, clock_hz=float(clock_hz),
                      tokens=tokens if tokens is not None else _guess_tokens(args))
     shapes: dict = {}
